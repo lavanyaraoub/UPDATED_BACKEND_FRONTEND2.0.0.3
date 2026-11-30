@@ -460,6 +460,18 @@ func TestAlarmCleared_WhenFaulted_SendsNoAlarms(t *testing.T) {
 	if len(ch) == 0 {
 		t.Error("AlarmCleared: expected messages on BroadCastUIChannel")
 	}
+	// The numeric Drive Error box is cleared by its own event; "No Alarms"
+	// alone left a stale code (e.g. 87) on screen after Reset.
+	sawDriveErrorCleared := false
+	for len(ch) > 0 {
+		m := <-ch
+		if m.Event == "drive_error_code" && m.Code == 0 {
+			sawDriveErrorCleared = true
+		}
+	}
+	if !sawDriveErrorCleared {
+		t.Error("AlarmCleared: expected a drive_error_code event with code 0 so the UI clears the Drive Error box")
+	}
 	// Alarm cache should now be "No Alarms"
 	if got := GetCurrentAlarm(); got != "No Alarms" {
 		t.Errorf("AlarmCleared: cache = %q want No Alarms", got)
@@ -467,6 +479,46 @@ func TestAlarmCleared_WhenFaulted_SendsNoAlarms(t *testing.T) {
 	// Error code cache should be 0
 	if GetCurrentErrorCode() != 0 {
 		t.Errorf("AlarmCleared: error code = %d want 0", GetCurrentErrorCode())
+	}
+}
+
+// Reset used Alarm("No Alarms"), which left the cached error code at 87; the
+// server then replayed it to the UI on the next get_current_alarm.
+func TestClearDriveError_ForgetsCachedCodeAndTellsUI(t *testing.T) {
+	ch := withBroadcastChannel(t)
+	t.Cleanup(func() { SetCurrentErrorCode(0) })
+
+	SetCurrentErrorCode(65280 + 87) // as stored after a hardware emergency
+	if GetCurrentErrorCode() == 0 {
+		t.Fatal("test setup: cached code should be non-zero")
+	}
+
+	ClearDriveError()
+
+	if got := GetCurrentErrorCode(); got != 0 {
+		t.Fatalf("cached error code = %d after ClearDriveError, want 0 (it would be replayed to the UI)", got)
+	}
+	saw := false
+	for len(ch) > 0 {
+		if m := <-ch; m.Event == "drive_error_code" && m.Code == 0 {
+			saw = true
+		}
+	}
+	if !saw {
+		t.Fatal("expected a drive_error_code event with code 0")
+	}
+}
+
+// Alarm("No Alarms") by itself must NOT be relied on to clear the code: this
+// pins the behaviour that made the extra call necessary.
+func TestAlarmNoAlarms_DoesNotClearCachedErrorCode(t *testing.T) {
+	_ = withBroadcastChannel(t)
+	t.Cleanup(func() { SetCurrentErrorCode(0); currentAlarmState.Store("No Alarms") })
+
+	SetCurrentErrorCode(65280 + 87)
+	Alarm("No Alarms")
+	if GetCurrentErrorCode() == 0 {
+		t.Fatal("Alarm(\"No Alarms\") unexpectedly cleared the cached code; the reset path no longer needs ClearDriveError")
 	}
 }
 

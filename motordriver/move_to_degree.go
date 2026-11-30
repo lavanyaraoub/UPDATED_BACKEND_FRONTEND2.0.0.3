@@ -4,6 +4,7 @@ import (
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	statusnotifier "EtherCAT/motordriver/statusnotifier"
+	"EtherCAT/rotaryabs"
 	"EtherCAT/settings"
 	"errors"
 	"fmt"
@@ -152,12 +153,14 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// ABS fast-path: already at target, no motion needed
 	// ----------------------------------------------------------
 	alreadyAtAbsoluteTarget := false
-	var stationaryAbsoluteGoal int32
+	var stationaryPlan rotaryabs.GoalPlan
 	if driverStatusAfterECS.mode == "ABS" {
 		activeBacklash := positiveBacklashMagnitude(driverStatusAfterECS.backlash)
 		stationaryPitch := getPitchError(device.Name, destination)
 		var stationaryErr error
-		stationaryAbsoluteGoal, stationaryErr = calculateFixedAbsoluteGoal(
+		// Linear axes: same goal as before. Absolute mode 4: goal in the
+		// continuous logical frame, compared with the logical position.
+		stationaryPlan, stationaryErr = calculateAbsoluteGoalPlan(
 			device,
 			destination,
 			0,
@@ -165,14 +168,12 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 			activeBacklash,
 		)
 		if stationaryErr == nil {
-			stationaryResidual := int64(stationaryAbsoluteGoal) - int64(device.PDOPos.Load())
-			if stationaryResidual < 0 {
-				stationaryResidual = -stationaryResidual
-			}
+			stationaryResidual := rotaryabs.Abs64(stationaryPlan.ResidualFrom(device.positionForMath()))
 			alreadyAtAbsoluteTarget = stationaryResidual <= int64(positionPulseTolerance)
 			logger.Info("[ABS-FAST-CHECK] destination=", destination,
-				" goal=", stationaryAbsoluteGoal,
-				" actual=", device.PDOPos.Load(),
+				" goal=", stationaryPlan.Goal,
+				" actual=", device.positionForMath(),
+				" raw=", device.PDOPos.Load(),
 				" residual=", stationaryResidual,
 				" activeBacklash=", activeBacklash,
 				" insideTolerance=", alreadyAtAbsoluteTarget)
@@ -181,11 +182,8 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 
 	if alreadyAtAbsoluteTarget {
 
-		// Double-check the raw PDO count immediately before declaring completion.
-		recheckResidual := int64(stationaryAbsoluteGoal) - int64(device.PDOPos.Load())
-		if recheckResidual < 0 {
-			recheckResidual = -recheckResidual
-		}
+		// Double-check the live count immediately before declaring completion.
+		recheckResidual := rotaryabs.Abs64(stationaryPlan.ResidualFrom(device.positionForMath()))
 		if recheckResidual <= int64(positionPulseTolerance) {
 
 			// ----------------------------------------------------------
@@ -246,7 +244,7 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 		// ABS and Zero Reference share the same direction, backlash, pitch-error
 		// and fixed-home target preparation. This guarantees that A0 and the
 		// Zero Ref button resolve to the same compensated encoder count.
-		absoluteGoal, _, _, directionPlan, goalErr := prepareFixedAbsoluteGoal(
+		absolutePlan, _, _, directionPlan, goalErr := prepareFixedAbsoluteGoal(
 			device, driverStatusAfterECS, destination, moveToPos,
 		)
 		if goalErr != nil {
@@ -254,8 +252,9 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 		} else {
 			notifyDriverStatus("destination_position", fmt.Sprintf("%f", destination), device)
 			clearTargetReached(device)
-			logger.Info("[ABS-POS EXEC] executing fixed absolute encoder goal=", absoluteGoal)
-			rotErr = doRotateToAbsoluteGoal(device, absoluteGoal)
+			logger.Info("[ABS-POS EXEC] executing fixed absolute encoder goal=", absolutePlan.Goal,
+				" mode4=", absolutePlan.Modulo > 0)
+			rotErr = executeAbsolutePlan(device, absolutePlan, "ABS")
 			completedDirection = directionPlan
 		}
 	} else {
@@ -482,16 +481,16 @@ func prepareFixedAbsoluteGoal(
 	driverStatus driverCurrentStatus,
 	destination float64,
 	signedPath float64,
-) (goal int32, pitchErr float64, backlash float64, directionPlan movementDirectionPlan, err error) {
+) (goal rotaryabs.GoalPlan, pitchErr float64, backlash float64, directionPlan movementDirectionPlan, err error) {
 	if device == nil {
-		return 0, 0, 0, movementDirectionPlan{}, errors.New("prepareFixedAbsoluteGoal: nil device")
+		return rotaryabs.GoalPlan{}, 0, 0, movementDirectionPlan{}, errors.New("prepareFixedAbsoluteGoal: nil device")
 	}
 
 	directionPlan = planMovementDirection(driverStatus, signedPath)
 	backlash = directionPlan.nextBacklash
 	pitchErr = getPitchError(device.Name, destination)
 
-	goal, err = calculateFixedAbsoluteGoal(
+	goal, err = calculateAbsoluteGoalPlan(
 		device,
 		destination,
 		signedPath,
@@ -499,7 +498,7 @@ func prepareFixedAbsoluteGoal(
 		backlash,
 	)
 	if err != nil {
-		return 0, pitchErr, backlash, directionPlan, err
+		return rotaryabs.GoalPlan{}, pitchErr, backlash, directionPlan, err
 	}
 
 	logger.Info("[POSITION-COMP ABS] previousDirection=", driverStatus.direction,
@@ -509,7 +508,8 @@ func prepareFixedAbsoluteGoal(
 		" destination=", destination,
 		" pitch=", pitchErr,
 		" backlash=", backlash,
-		" goal=", goal)
+		" goal=", goal.Goal,
+		" travel=", goal.Travel())
 
 	return goal, pitchErr, backlash, directionPlan, nil
 }
@@ -533,8 +533,10 @@ func RefreshCurrentPosition() {
 	}
 	for _, dev := range devices {
 		var rawPulses int32
+		counts := int64(0)
 		if dev.PdoReady {
 			rawPulses = dev.PDOPos.Load()
+			counts = devicePositionCounts(dev)
 		} else {
 			// SDO fallback: read 0x6064 directly
 			operation, opErr := GetEtherCATOperation("pollstatus", dev.Device.AddressConfigName)
@@ -548,9 +550,10 @@ func RefreshCurrentPosition() {
 				continue
 			}
 			rawPulses = val
+			counts = int64(val)
 		}
 
-		degrees, _ := currentPosition(rawPulses, dev.Device.DriveXRatio, dev.Name)
+		degrees, _ := currentPositionFromCounts(counts, dev.Device.DriveXRatio, dev.Name)
 		currentDriverPosition(dev, degrees)
 		logger.Info(fmt.Sprintf("[SYNC] Position refreshed to %.3f° (raw: %d) for drive %s",
 			degrees, rawPulses, dev.Name))
@@ -563,9 +566,9 @@ func ReadActualPositionFromDrive(driveName string) float64 {
 	devices := getMasterDevices()
 	for _, dev := range devices {
 		if dev.Name == driveName {
-			var rawPulses int32
+			var counts int64
 			if dev.PdoReady {
-				rawPulses = dev.PDOPos.Load()
+				counts = devicePositionCounts(dev)
 			} else {
 				operation, opErr := GetEtherCATOperation("pollstatus", dev.Device.AddressConfigName)
 				if opErr != nil || len(operation.Steps) == 0 {
@@ -575,9 +578,9 @@ func ReadActualPositionFromDrive(driveName string) float64 {
 				if sdoErr != nil {
 					break
 				}
-				rawPulses = val
+				counts = int64(val)
 			}
-			degrees, _ := currentPosition(rawPulses, dev.Device.DriveXRatio, driveName)
+			degrees, _ := currentPositionFromCounts(counts, dev.Device.DriveXRatio, driveName)
 			return degrees
 		}
 	}

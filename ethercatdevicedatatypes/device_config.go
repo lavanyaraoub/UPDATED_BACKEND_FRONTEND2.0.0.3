@@ -1,5 +1,7 @@
 package ethercatdevicedatatypes
 
+import "EtherCAT/rotaryabs"
+
 // Device struct holds the details of the connected device.
 type Device struct {
 	Name              string `yaml:"name"`
@@ -21,6 +23,11 @@ type Device struct {
 	// be silently overwritten by the injection and cause confusion.
 	RPMConst    int // encoder counts per RPM — drive-specific, from drive YAML
 	DriveXRatio int // encoder counts per output shaft revolution — drive-specific, from drive YAML
+
+	// AbsEncoder is the expected absolute-encoder setup (Pr0.15 / Pr6.88),
+	// injected from the drive YAML motion.absolute_encoder block. Zero value
+	// = legacy linear behaviour.
+	AbsEncoder rotaryabs.Config `yaml:"-"`
 }
 
 // Devices holds the array of device configured

@@ -403,6 +403,13 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 	//
 	//   Fix: if a fault is active, block the run and keep the alarm visible.
 	//   The operator must reset the fault before running a program.
+	if channels.EmergencyActive() {
+		errMsg := fmt.Errorf("cannot run program: emergency is active — press Reset first")
+		logger.Warn("[EXECUTOR]", errMsg)
+		channels.SendAlarm("Emergency active — press Reset")
+		return errMsg
+	}
+
 	if motor.GetCurrentAlarm() != "No Alarms" {
 		errMsg := fmt.Errorf("cannot run program: drive is faulted — %s", motor.GetCurrentAlarm())
 		logger.Warn("[EXECUTOR]", errMsg)
@@ -469,9 +476,10 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 	}
 
 	logger.Trace("executing commands from", execContext.NextLineWhenStopped)
+	beginEmergencyScope()
 	execErr := executeCommands(commands, execContext.NextLineWhenStopped)
 
-	if !execContext.StopExecution {
+	if !execContext.StopExecution && !emergencyAbortRequested() {
 		channels.NotifyMotorDriver(channels.PROGRAM_EXEC_COMPLETED, "", "A", 0)
 		ResetExecutingProgram()
 	}
@@ -505,9 +513,37 @@ func canExecuteGivenCommands(commands []dt.Command) error {
 // executeCommands — recursive execution engine
 // ---------------------------------------------------------------------------
 
+// runEmergencySeq is the value of channels.EmergencySeq() when the current
+// program run started. If an emergency has been triggered since, this run is
+// dead for good, even after Reset has cleared the latch, so no goroutine that
+// wakes up late can continue it.
+var runEmergencySeq atomic.Uint64
+
+// beginEmergencyScope must be called immediately before a real (non-trial)
+// run starts executing commands.
+func beginEmergencyScope() { runEmergencySeq.Store(channels.EmergencySeq()) }
+
+// emergencyAbortRequested reports whether the running program must stop NOW
+// and must not start another line. It reads the synchronous emergency latch
+// directly (set before any stop message is sent), so it does not depend on the
+// order in which reset/stop messages are consumed.
+func emergencyAbortRequested() bool {
+	return channels.EmergencyActive() || channels.EmergencySeq() != runEmergencySeq.Load()
+}
+
 func executeCommands(commands []dt.Command, nextCommandIndex int) error {
 	if execContext.StopExecution {
 		logger.Info("Execution stopped. Unwinding command calls...")
+		return nil
+	}
+
+	// Emergency: never start another line. Emergency is destructive, so the
+	// program restarts from line 0 after Reset.
+	if !execContext.TrialModeActive && emergencyAbortRequested() {
+		logger.Warn("[EXECUTOR] emergency active — program aborted, line", nextCommandIndex, "NOT executed")
+		execContext.StopExecution = true
+		execContext.HasResetted = true
+		execContext.NextLineWhenStopped = 0
 		return nil
 	}
 
@@ -531,6 +567,19 @@ func executeCommands(commands []dt.Command, nextCommandIndex int) error {
 		return err
 	}
 
+	// Emergency during (or right after) this command. An aborted move returns
+	// to here looking like a normal completion, so it must be detected before
+	// the block-wait below and before the next line is chosen. The local
+	// variable is authoritative: execContext.Reset() (run by the reset
+	// handler) clears StopExecution and must not be able to un-stop us.
+	emergencyAbort := !execContext.TrialModeActive && emergencyAbortRequested()
+	if emergencyAbort {
+		logger.Warn("[EXECUTOR] emergency during line", nextCommandIndex,
+			"— next line will NOT be executed")
+		execContext.StopExecution = true
+		execContext.HasResetted = true
+	}
+
 	// RS232: reload file after every command.
 	if IsRS232Enabled() && execContext.ExecutingFilePath != "" {
 		updatedCommands, reloadErr := createCommands(execContext.ExecutingFilePath)
@@ -550,7 +599,7 @@ func executeCommands(commands []dt.Command, nextCommandIndex int) error {
 	// false → command was interrupted mid-wait → resume at SAME line (re-run it)
 	blockWaitCompleted := false
 
-	if waitForNextBlock && !execContext.TrialModeActive {
+	if waitForNextBlock && !execContext.TrialModeActive && !emergencyAbort {
 		if IsRS232Enabled() {
 			nextIdx := nextCommandIndex + 1
 			execContext.NextLineWhenStopped = nextIdx
@@ -593,8 +642,8 @@ func executeCommands(commands []dt.Command, nextCommandIndex int) error {
 		}
 	}
 
-	if execContext.StopExecution {
-		if execContext.HasResetted {
+	if execContext.StopExecution || emergencyAbort {
+		if execContext.HasResetted || emergencyAbort {
 			// Reset pressed — always restart from line 0.
 			execContext.NextLineWhenStopped = 0
 			logger.Debug("Reset — next start will be line 0")
@@ -703,8 +752,12 @@ func ResumeExecution() error {
 	if execContext.NextLineWhenStopped == 0 {
 		return nil
 	}
+	if channels.EmergencyActive() {
+		return fmt.Errorf("cannot resume: emergency is active — press Reset first")
+	}
 	execContext.StopExecution = false
 	logger.Info("resuming execution from line ", execContext.NextLineWhenStopped)
+	beginEmergencyScope()
 	return executeCommands(execContext.Commands, execContext.NextLineWhenStopped)
 }
 

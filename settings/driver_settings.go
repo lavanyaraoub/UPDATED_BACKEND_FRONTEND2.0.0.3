@@ -52,6 +52,11 @@ type DriverSettings struct {
 	// A separate validity flag is required because encoder count 0 is a valid
 	// home position immediately after a multiturn reset.
 	HomingValid bool `json:"homing_valid,omitempty"`
+	// HomingAbsFrame records the absolute-encoder setup the home calibration
+	// was captured in ("" = legacy linear, e.g. Pr0.15 = 2). A calibration
+	// from another frame is rejected so that switching the drive to
+	// Pr0.15 = 4 forces one fresh Multiturn Reset + Home Offset.
+	HomingAbsFrame string `json:"homing_abs_frame,omitempty"`
 }
 
 type BinaryPosFeed struct {
@@ -410,9 +415,29 @@ func SaveHomingReference(driveName string, apos int32) error {
 	return os.Rename(tmp, path)
 }
 
+// SaveHomingCalibrationInFrame is SaveHomingCalibration that also records the
+// absolute-encoder frame (see DriverSettings.HomingAbsFrame). Use it when a
+// NEW encoder origin is captured (multiturn reset).
+func SaveHomingCalibrationInFrame(driveName string, encoderZeroApos, homingApos int32, driveXRatio int, frame string) error {
+	return saveHomingCalibration(driveName, encoderZeroApos, homingApos, driveXRatio, &frame)
+}
+
 // SaveHomingCalibration atomically persists the encoder origin captured after
-// multiturn reset and the derived fixed machine-zero pulse target.
+// multiturn reset and the derived fixed machine-zero pulse target. The stored
+// absolute frame is left unchanged (used when only Home Offset changes).
 func SaveHomingCalibration(driveName string, encoderZeroApos, homingApos int32, driveXRatio ...int) error {
+	ratio := 0
+	if len(driveXRatio) > 0 {
+		ratio = driveXRatio[0]
+	}
+	return saveHomingCalibration(driveName, encoderZeroApos, homingApos, ratio, nil)
+}
+
+func saveHomingCalibration(driveName string, encoderZeroApos, homingApos int32, ratio int, frame *string) error {
+	driveXRatio := []int{}
+	if ratio > 0 {
+		driveXRatio = append(driveXRatio, ratio)
+	}
 	path := helper.AppendWDPath("/settings/settings.json")
 	raw, err := ioutil.ReadFile(path)
 	if err != nil {
@@ -441,6 +466,14 @@ func SaveHomingCalibration(driveName string, encoderZeroApos, homingApos int32, 
 		driveMap["homing_drive_x_ratio"] = json.RawMessage(ratioBytes)
 	}
 	driveMap["homing_valid"] = json.RawMessage("true")
+	if frame != nil {
+		if *frame == "" {
+			delete(driveMap, "homing_abs_frame")
+		} else {
+			frameBytes, _ := json.Marshal(*frame)
+			driveMap["homing_abs_frame"] = json.RawMessage(frameBytes)
+		}
+	}
 
 	newDriveBlob, err := json.Marshal(driveMap)
 	if err != nil {
@@ -453,6 +486,9 @@ func SaveHomingCalibration(driveName string, encoderZeroApos, homingApos int32, 
 		settingsRoot = make(SettingsRoot)
 	}
 	existing := settingsRoot[driveName]
+	if frame != nil {
+		existing.HomingAbsFrame = *frame
+	}
 	existing.EncoderZeroApos = encoderZeroApos
 	existing.HomingApos = homingApos
 	if len(driveXRatio) > 0 && driveXRatio[0] > 0 {

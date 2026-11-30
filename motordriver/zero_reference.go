@@ -4,6 +4,7 @@ import (
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	notifier "EtherCAT/motordriver/statusnotifier"
+	"EtherCAT/rotaryabs"
 	"EtherCAT/settings"
 	"fmt"
 	"math"
@@ -69,27 +70,24 @@ func moveToZero(device *MasterDevice) error {
 	if !(IsPDOActive() && device.PdoPosReady) {
 		return fmt.Errorf("PDO position not ready (PdoPosReady=false). Zero reference is PDO-only in this build")
 	}
-	if !envSettings.HomingValid {
-		return fmt.Errorf("zero reference is not calibrated for %s; perform multiturn reset and apply Home Offset", device.Name)
+	if err := homeCalibrationError(device, envSettings); err != nil {
+		return fmt.Errorf("zero reference: %w", err)
+	}
+	if msg := device.AbsSetupError(); msg != "" {
+		return fmt.Errorf("zero reference blocked for %s: %s", device.Name, msg)
 	}
 	if device.Device.DriveXRatio <= 0 {
 		return fmt.Errorf("zero reference requires a positive drive_x_ratio for %s", device.Name)
 	}
 
 	// HomingApos is the one fixed raw encoder count representing machine 0 deg.
-	// This uncompensated home target is used only for the no-motion fast path.
 	// When movement is required, the final target is prepared by the exact same
 	// direction/backlash/pitch/fixed-home helper used by the A0 command.
-	ratio := int64(device.Device.DriveXRatio)
-	countsPerRevolution := int64(360) * ratio
-	currentPulse := int64(device.PDOPos.Load())
-	fixedHome := int64(envSettings.HomingApos) + int64(device.AposCorrection.Load())
-	revolution := nearestIntegerQuotient(currentPulse-fixedHome, countsPerRevolution)
-	uncompensatedGoal64 := fixedHome + revolution*countsPerRevolution
-	if uncompensatedGoal64 < int64(-1<<31) || uncompensatedGoal64 > int64(1<<31-1) {
-		return fmt.Errorf("zero-reference target overflow for %s: %d", device.Name, uncompensatedGoal64)
-	}
-	uncompensatedTarget := int32(uncompensatedGoal64)
+	//
+	// Positions here are in the positionForMath frame: raw 0x6064 for linear
+	// axes (unchanged behaviour), continuous logical position in absolute
+	// mode 4.
+	currentPulse := device.positionForMath()
 
 	// If the previous command already used backlash compensation, the physical
 	// zero can intentionally sit away from raw HomingApos. Build the no-motion
@@ -103,7 +101,7 @@ func moveToZero(device *MasterDevice) error {
 	)
 	activeBacklash := positiveBacklashMagnitude(driverStatus.backlash)
 	stationaryPitch := getPitchError(device.Name, targetPosition)
-	targetPulse, stationaryGoalErr := calculateFixedAbsoluteGoal(
+	stationaryPlan, stationaryGoalErr := calculateAbsoluteGoalPlan(
 		device,
 		targetPosition,
 		0,
@@ -113,15 +111,13 @@ func moveToZero(device *MasterDevice) error {
 	if stationaryGoalErr != nil {
 		return stationaryGoalErr
 	}
-	residual := int64(targetPulse) - currentPulse
-	if residual < 0 {
-		residual = -residual
-	}
+	targetPulse := stationaryPlan.Goal
+	residual := rotaryabs.Abs64(stationaryPlan.ResidualFrom(currentPulse))
 	logger.Info("[PDO-ZERO ABS] drive=", device.Name,
-		" fixedHome=", fixedHome,
+		" home=", envSettings.HomingApos,
 		" current=", currentPulse,
-		" revolution=", revolution,
-		" uncompensatedTarget=", uncompensatedTarget,
+		" raw=", device.PDOPos.Load(),
+		" mode4=", device.moduloMode(),
 		" activeBacklash=", activeBacklash,
 		" stationaryTarget=", targetPulse,
 		" residual=", residual)
@@ -167,7 +163,7 @@ func moveToZero(device *MasterDevice) error {
 		true,
 	)
 
-	compensatedGoal, pitchErr, backlash, directionPlan, goalErr := prepareFixedAbsoluteGoal(
+	compensatedPlan, pitchErr, backlash, directionPlan, goalErr := prepareFixedAbsoluteGoal(
 		device,
 		driverStatus,
 		destination,
@@ -176,18 +172,14 @@ func moveToZero(device *MasterDevice) error {
 	if goalErr != nil {
 		return goalErr
 	}
-	targetPulse = compensatedGoal
-	compensatedResidual := int64(targetPulse) - currentPulse
-	if compensatedResidual < 0 {
-		compensatedResidual = -compensatedResidual
-	}
+	targetPulse = compensatedPlan.Goal
+	compensatedResidual := rotaryabs.Abs64(compensatedPlan.ResidualFrom(device.positionForMath()))
 	logger.Info("[PDO-ZERO A0-COMP] drive=", device.Name,
 		" currentDeg=", driverStatus.currentPosition,
 		" signedPath=", signedPath,
 		" destination=", destination,
 		" pitch=", pitchErr,
 		" backlash=", backlash,
-		" uncompensatedTarget=", uncompensatedTarget,
 		" compensatedTarget=", targetPulse,
 		" residual=", compensatedResidual)
 
@@ -222,7 +214,7 @@ func moveToZero(device *MasterDevice) error {
 	// Target calculation remains fixed/home-referenced above; only execution is
 	// shared, matching the reliable structure used by test environment23.
 	logger.Info("[PDO-ZERO] one-shot PP move using A0 absolute target. current:", currentPulse, "target:", targetPulse)
-	if err := runPositionGoal(device, targetPulse, "ZERO"); err != nil {
+	if err := executeAbsolutePlan(device, compensatedPlan, "ZERO"); err != nil {
 		return err
 	}
 

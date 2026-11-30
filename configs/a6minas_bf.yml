@@ -38,7 +38,7 @@ ethercat:
           name: "profile velocity"
           address: 0x6081
           subindex: 0x00
-          value: "1000000"
+          value: "1200000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -46,7 +46,7 @@ ethercat:
           name: "profile acceleration"
           address: 0x6083
           subindex: 0x00
-          value: "10000000"
+          value: "2400000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -54,7 +54,7 @@ ethercat:
           name: "profile deceleration"
           address: 0x6084
           subindex: 0x00
-          value: "10000000"
+          value: "2400000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -73,7 +73,7 @@ ethercat:
           name: "quick stop deceleration"
           address: 0x6085
           subindex: 0x00
-          value: "2000000000"
+          value: "10000000"
           delay: 0
           isBinary: false
           dataType: "U32"
@@ -568,8 +568,34 @@ ethercat:
 #                A6 Minas with 20-bit encoder: 20000
 # ============================================================
 motion:
-  rpm_const: 90000.0048   # 17-bit encoder, gear ratio 1:90 (1333.3334 * 90)
-  drive_x_ratio: 20000 # 17-bit encoder, gear ratio 1:90
+  rpm_const: 60000   # 17-bit encoder, gear ratio 1:90 (1333.3334 * 90)
+  drive_x_ratio: 30000 # 17-bit encoder, gear ratio 1:90
+  # ----------------------------------------------------------------
+  # absolute_encoder: Pr0.15 = 4 "infinite rotation absolute" (rotary table).
+  # Remove this whole block to return to the legacy Pr0.15 = 2 behaviour.
+  #
+  # mode:                  expected Pr0.15. 4 = infinite rotation absolute.
+  # multiturn_upper_limit: expected Pr6.88 = gearbox ratio - 1 (1:300 -> 299),
+  #                        so ONE multi-turn wrap = ONE table revolution.
+  #                        If the gearbox changes, change this AND Pr6.88.
+  # modulo_counts:         range of 0x6064 in command units
+  #                        = (Pr6.88 + 1) x command units per motor revolution
+  #                        = 300 x 36000 = 10800000
+  #                        Must be a whole multiple of 360 x drive_x_ratio
+  #                        (10800000); startup refuses mode 4 otherwise.
+  #                        If drive_x_ratio changes, change this too.
+  # positioning_option:    expected 0x60F2. 2 = relative moves are measured
+  #                        from the position actual value (0x6064). The
+  #                        configure: block above writes it.
+  # verify_parameters:     read Pr0.15 / Pr6.88 / 0x60F2 back at startup and
+  #                        block absolute positioning on a mismatch.
+  # ----------------------------------------------------------------
+  absolute_encoder:
+    mode: 4
+    multiturn_upper_limit: 299
+    modulo_counts: 10800000
+    positioning_option: 2
+    verify_parameters: true
 
 pdo:
   # DC sync: locks SYNC0/SYNC1 events to the EtherCAT master reference clock.
@@ -623,7 +649,7 @@ pdo:
         - index: 0x6061
           subindex: 0x00
           bits: 8
-          name: op_mode_display
+          name: op_mode_disp
         - index: 0x6064
           subindex: 0x00
           bits: 32

@@ -772,6 +772,10 @@ func TestListenDriverAction_SetRPM_DoesNotPanic(t *testing.T) {
 }
 
 func TestListenDriverAction_Emergency_DoesNotPanic(t *testing.T) {
+	// The EMERGENCY action latches the global emergency state; release it so
+	// later tests that start moves are not rejected.
+	channels.ClearEmergency()
+	t.Cleanup(channels.ClearEmergency)
 	channels.BroadCastUIChannel = make(chan channels.SocketMessage, 4)
 	t.Cleanup(func() { channels.BroadCastUIChannel = nil })
 

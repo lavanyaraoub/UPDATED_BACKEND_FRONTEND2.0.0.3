@@ -175,6 +175,7 @@ func handle(nc net.Conn) {
 				stopRequested.Store(true)
 			}
 			jogging.Store(false)
+			channels.TriggerEmergency()
 			channels.NotifyMotorDriver("EMERGENCY", "", driveName, 0)
 			c.send("ACK")
 

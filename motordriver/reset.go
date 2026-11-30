@@ -69,6 +69,31 @@ func forceServoCycle(devices []*MasterDevice) {
 			continue
 		}
 
+		// Quick Stop Active is what an emergency stop leaves behind
+		// (0x605A = 6). The way out is Enable Operation (CiA-402 transition
+		// 16), which the cyclic task now sends because the emergency latch was
+		// cleared just before this call. Give it time instead of cycling the
+		// servo: Disable Voltage does not leave this state reliably, so the old
+		// 200 ms + 200 ms cycle ended with the drive still in Quick Stop Active
+		// and a "drive not operational" alarm, and a second Reset was needed.
+		if (sw & 0x006F) == 0x0007 {
+			const quickStopRecoverTimeout = 1500 * time.Millisecond
+			deadline := time.Now().Add(quickStopRecoverTimeout)
+			for time.Now().Before(deadline) {
+				if uint16(d.PDOStatus.Load()&0x006F) == 0x0027 {
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+			if uint16(d.PDOStatus.Load()&0x006F) == 0x0027 {
+				logger.Info("[RESET]", d.Name, "recovered from Quick Stop Active via Enable Operation")
+				continue
+			}
+			logger.Warn("[RESET]", d.Name, "still not Operation Enabled after Quick Stop recovery wait, sw=",
+				fmt.Sprintf("0x%04X", uint16(d.PDOStatus.Load()&0xFFFF)), "— cycling servo")
+			sw = uint16(d.PDOStatus.Load() & 0xFFFF)
+		}
+
 		logger.Info("[RESET] cycling servo for", d.Name,
 			"sw=", fmt.Sprintf("0x%04X", sw))
 		d.pdoForcedServoCycleActive.Store(true)

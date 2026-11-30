@@ -240,6 +240,11 @@ func emergency(masterDevice *MasterDevice) error {
 	logger.Trace("emergency activated ", masterDevice.Name)
 
 	if IsPDOActive() {
+		// The CiA-402 Quick Stop itself is issued by the 1 ms cyclic task as
+		// soon as channels.EmergencyActive() is set (see pdo_cyclic_task.go);
+		// it cancels the running trajectory in every operating mode. The mode-3
+		// ramp below is kept only as the software-side bookkeeping.
+		logger.Warn("[PDO] emergency: CiA-402 Quick Stop active — trajectory cancelled by the cyclic task for driver:", masterDevice.Name)
 		for _, d := range masterDevices {
 			if d.Name == masterDevice.Name {
 				if d.IsJogEnabled() {

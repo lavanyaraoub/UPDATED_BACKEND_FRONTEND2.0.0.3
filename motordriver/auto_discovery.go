@@ -1,6 +1,7 @@
 package motordriver
 
 import (
+	"EtherCAT/rotaryabs"
 	"fmt"
 	"os"
 
@@ -28,6 +29,45 @@ type MotionConfig struct {
 	// A6 Minas: 20000  (20-bit encoder, 1:1 to output)
 	// Delta ASDA2E: 10000
 	DriveXRatio int `yaml:"drive_x_ratio"`
+
+	// AbsoluteEncoder describes the drive's absolute-encoder setup. Optional:
+	// when absent the axis runs the legacy linear position maths.
+	AbsoluteEncoder AbsoluteEncoderYAML `yaml:"absolute_encoder"`
+}
+
+// AbsoluteEncoderYAML mirrors motion.absolute_encoder in a drive YAML.
+//
+//	absolute_encoder:
+//	  mode: 4                    # expected Pr0.15 (4 = infinite rotation absolute)
+//	  multiturn_upper_limit: 89  # expected Pr6.88 (gear ratio - 1)
+//	  modulo_counts: 43200000    # 0x6064 range = (Pr6.88+1) x command units/motor rev
+//	  positioning_option: 2      # expected 0x60F2 (relative moves from 0x6064)
+//	  verify_parameters: true    # read the above back from the drive at startup
+type AbsoluteEncoderYAML struct {
+	Mode                int   `yaml:"mode"`
+	MultiTurnUpperLimit int   `yaml:"multiturn_upper_limit"`
+	ModuloCounts        int64 `yaml:"modulo_counts"`
+	PositioningOption   *int  `yaml:"positioning_option"`
+	VerifyParameters    *bool `yaml:"verify_parameters"`
+}
+
+// ToConfig converts the YAML block to the runtime configuration, applying
+// safe defaults (verify = true, 0x60F2 = 2).
+func (a AbsoluteEncoderYAML) ToConfig() rotaryabs.Config {
+	cfg := rotaryabs.Config{
+		Mode:                      a.Mode,
+		MultiTurnUpperLimit:       a.MultiTurnUpperLimit,
+		ModuloCounts:              a.ModuloCounts,
+		VerifyParameters:          true,
+		ExpectedPositioningOption: 2,
+	}
+	if a.VerifyParameters != nil {
+		cfg.VerifyParameters = *a.VerifyParameters
+	}
+	if a.PositioningOption != nil {
+		cfg.ExpectedPositioningOption = *a.PositioningOption
+	}
+	return cfg
 }
 
 // motionConfigFile mirrors only the motion: block of a drive YAML.

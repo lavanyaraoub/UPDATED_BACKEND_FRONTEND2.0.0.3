@@ -159,6 +159,11 @@ func runSystemReset() (stopRequested bool) {
 		dev.desiredOpMode.Store(0)
 	}
 
+	// The operator pressed Reset: stop/reset messages were queued above, the
+	// aborted program has been invalidated (EmergencySeq changed), and the
+	// drive state is being recovered. Motion may be accepted again.
+	channels.ClearEmergency()
+
 	// A plain fault reset only touches drives with statusword bit 3 set. The
 	// servo cycle also recovers non-faulted drives stuck after jog/quick-stop.
 	forceServoCycle(masterDevices)
@@ -251,6 +256,10 @@ drained:
 		statusnotifier.Alarm(postResetAlarm)
 	} else {
 		statusnotifier.SocketMessage("reset_done", "reset completed")
+		// Alarm("No Alarms") alone leaves the cached error code (e.g. 87 after a
+		// hardware emergency) in place, and the server replays it to the UI on
+		// the next get_current_alarm. Clear it with the alarm.
+		statusnotifier.ClearDriveError()
 		statusnotifier.Alarm("No Alarms")
 	}
 	return stopRequested

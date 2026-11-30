@@ -503,8 +503,13 @@ func (a6 A6Minas) SetupPDO(dev *MasterDevice) error {
 	// The A6 ignores 0x60FE:01 (output values) unless 0x60FE:02 has the
 	// corresponding bits set. We own all bits so any output write takes effect.
 	if dev.PdoDigOutReady {
-		dev.desiredDigOutVal.Store(0xFFFFFFFF)  // 0x60FE:02: EtherCAT owns all bits
-		dev.desiredDigOutMask.Store(0x00000000) // 0x60FE:01: all outputs LOW initially
+		// Start with every output OFF, the same state the machine ran with
+		// before this function was reached. PDOUpdateDigitalOutputBits later
+		// writes desiredDigOutMask=0xFFFFFFFF, so pre-loading desiredDigOutVal
+		// with 0xFFFFFFFF switched ON every output (brake/clamp bit 0x2
+		// included) on the first FIN pulse.
+		dev.desiredDigOutVal.Store(0x00000000)
+		dev.desiredDigOutMask.Store(0x00000000)
 	}
 
 	dev.PdoMTReady = false

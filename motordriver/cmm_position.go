@@ -18,7 +18,7 @@ func GetActualPositionDeg(driveName string) (float64, error) {
 		if !dev.PdoReady {
 			return 0, fmt.Errorf("PDO not ready for drive %s", driveName)
 		}
-		deg, _ := currentPosition(dev.PDOPos.Load(), dev.Device.DriveXRatio, dev.Name)
+		deg, _ := currentPositionFromCounts(devicePositionCounts(dev), dev.Device.DriveXRatio, dev.Name)
 		return deg, nil
 	}
 	return 0, fmt.Errorf("drive %s not found", driveName)

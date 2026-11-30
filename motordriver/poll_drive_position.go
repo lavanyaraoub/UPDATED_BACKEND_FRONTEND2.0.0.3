@@ -140,24 +140,25 @@ func pollDrivePositionProcess(device *MasterDevice, stop <-chan struct{}) {
 		default:
 		}
 
-		var rawPulses int32
+		var counts int64
 
 		// Read position: prefer PDO buffer (updated every 10 ms by cyclic task).
 		// Fall back to SDO only when PDO was not successfully configured.
+		// In absolute mode 4 the PDO path uses the continuous logical position.
 		if device.PdoReady && IsPDOActive() {
-			rawPulses = device.PDOPos.Load()
+			counts = devicePositionCounts(device)
 		} else {
 			operation, opErr := GetEtherCATOperation("pollstatus", device.Device.AddressConfigName)
 			if opErr == nil && len(operation.Steps) > 0 {
 				sdoVal, _ := DrivePosition(device.Master, device.Position, operation.Steps[0])
-				rawPulses = sdoVal
+				counts = int64(sdoVal)
 			}
 		}
 
 		driverStatus := getCurrentDriverStatus(device.Name)
 
-		// Convert raw encoder counts to degrees.
-		curPos, posWithErrCorrection := currentPosition(rawPulses, device.Device.DriveXRatio, device.Name)
+		// Convert encoder counts to degrees.
+		curPos, posWithErrCorrection := currentPositionFromCounts(counts, device.Device.DriveXRatio, device.Name)
 
 		// Apply pitch error, backlash and work offset for the UI display value.
 		pitchError := getPitchError(device.Name, driverStatus.destinationPosition)

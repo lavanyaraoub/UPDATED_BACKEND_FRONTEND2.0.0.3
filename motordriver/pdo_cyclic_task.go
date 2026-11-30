@@ -17,6 +17,7 @@ static void set_realtime_priority() {
 import "C"
 
 import (
+	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	"errors"
 	"fmt"
@@ -79,9 +80,28 @@ func cia402NextControlword(status uint16, opEnabled *bool, faultReset bool, driv
 	case 0x0027: // Operation Enabled → stay
 		*opEnabled = true
 		return 0x000F
+	case 0x0007:
+		// Quick Stop Active (left behind by an emergency stop, 0x605A = 5/6/7).
+		// "Shutdown" (0x0006) is NOT a valid command from this state, so the old
+		// default branch left the drive stuck here. Enable Operation (CiA-402
+		// transition 16) returns it to Operation Enabled. While the emergency
+		// latch is set the cyclic task overrides the controlword, so this only
+		// runs after the operator pressed Reset.
+		return 0x000F
 	default:
 		return 0x0006
 	}
+}
+
+// shutdownControlword returns the controlword used when the servo must be
+// brought down (shutdown / multi-turn reset / forced servo cycle). From Quick
+// Stop Active the only command that leaves the state is Disable Voltage
+// (0x0000); Shutdown (0x0006) is ignored there.
+func shutdownControlword(status uint16) uint16 {
+	if status&0x006F == 0x0007 {
+		return 0x0000
+	}
+	return 0x0006
 }
 
 // ============================================================
@@ -445,6 +465,10 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 		}
 		d.DomainPD = (*C.uint8_t)(pd)
 		logger.Info(fmt.Sprintf("[PDO] Domain data mapped for %s", d.Name))
+		// Absolute mode 4: the logical position re-seeds from the first
+		// real 0x6064 sample of this cyclic run. Safe because the angle is
+		// always derived modulo one table revolution from the home count.
+		d.resetLogicalPosition()
 	}
 
 	pdoStopCh = make(chan struct{})
@@ -559,6 +583,9 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 					if d.PdoReady {
 						pos := C.read_s32(d.DomainPD, d.OffPos)
 						d.PDOPos.Store(int32(pos))
+						// Absolute mode 4: keep the continuous 64-bit position.
+						// No-op for axes without an absolute_encoder block.
+						d.updateLogicalPosition(int32(pos))
 					}
 					if d.PdoErrorReady {
 						ec := C.read_u16(d.DomainPD, d.OffErrorCode)
@@ -611,8 +638,26 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 						}
 					}
 
+					// ── EMERGENCY: CiA-402 Quick Stop ─────────────────────
+					// The emergency latch is set synchronously by the UI/CMM
+					// handler, so this reacts within one 1 ms cycle. Quick Stop
+					// (controlword bit 2 low) cancels the running trajectory in
+					// EVERY operating mode and decelerates with 0x6085 (0x605A = 6,
+					// then the drive stays in Quick Stop Active holding position).
+					// The previous approach only asked for "mode 3, velocity 0";
+					// the drive does not change operating mode mid-move, so a
+					// Profile Position move simply ran on to its target.
+					// Skipped when the drive is faulted (bit 3): it already stopped.
+					emergencyQuickStop := channels.EmergencyActive() && (status&0x0008) == 0
+
 					// ── Write RxPDO (master → drive) ──────────────────────
-					if opEnabled {
+					if emergencyQuickStop {
+						C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(0x0002))
+						// Never let a half-finished set-point handshake survive
+						// the emergency and fire after recovery.
+						d.ppSetpointPending.Store(false)
+						latchCounters[idx] = 0
+					} else if opEnabled {
 						switch {
 						case d.IsJogEnabled():
 							// Profile Velocity (Mode 3)
@@ -661,7 +706,8 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 
 						case d.IsPosEnabled():
 							// Profile Position (Mode 1)
-							goal := d.desiredTargetPosition.Load()
+							// goal and its relative flag are read together (one atomic).
+							goal, relative := d.loadPPTarget()
 							C.write_s8(d.DomainPD, d.OffOpMode, C.int8_t(1))
 							C.write_s32(d.DomainPD, d.OffTargetPos, C.int32_t(goal))
 							C.write_s32(d.DomainPD, d.OffTargetVel, C.int32_t(0))
@@ -676,6 +722,13 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 							// sequence. We do not queue or replace targets while another PP move
 							// is in progress; the executor waits for each move to finish.
 							base := uint16(0x000F)
+							if relative {
+								// Controlword bit 6 (abs/rel) = 1: 607Ah is a relative
+								// distance (absolute mode 4 only). It must be stable
+								// before and during the bit4 rising edge, so it is part
+								// of base for the whole PP sequence.
+								base |= 0x0040
+							}
 							if d.ppSetpointPending.Load() {
 								// Profile Position set-point handshake (CiA-402 §9.4.2):
 								//
@@ -764,7 +817,7 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 						// The StopPDOCyclic C tight-loop avoids this by always writing 0x0006
 						// directly. Here we must do the same for the Go-level 1ms ticker.
 						if d.pdoShutdownActive.Load() || d.pdoMTResetActive.Load() || d.pdoForcedServoCycleActive.Load() {
-							C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(0x0006))
+							C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(shutdownControlword(status)))
 						} else {
 							C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(cw))
 						}
@@ -786,7 +839,9 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 						} else if d.IsPosEnabled() {
 							// FIX 2: Maintain Mode 1 and GOAL position during transition!
 							// Do NOT feed 'actual' here, or the Nidec will see a massive jump the millisecond it enables.
-							goal := d.desiredTargetPosition.Load()
+							// bit4 is never raised in this branch, so a relative value
+							// written here cannot start a move.
+							goal, _ := d.loadPPTarget()
 							C.write_s8(d.DomainPD, d.OffOpMode, C.int8_t(1))
 							C.write_s32(d.DomainPD, d.OffTargetPos, C.int32_t(goal))
 							C.write_s32(d.DomainPD, d.OffTargetVel, C.int32_t(0))

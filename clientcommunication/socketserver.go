@@ -323,6 +323,9 @@ func socketEventsCreator(server *gosocketio.Server) {
 
 	server.On("emergency", func(c *gosocketio.Channel, msg channels.SocketMessage) {
 		logger.Debug("emergency activated")
+		// Latch FIRST, synchronously: no motion may start from this instant,
+		// regardless of how the asynchronous stop messages are ordered.
+		channels.TriggerEmergency()
 		channels.NotifyMotorDriver("EMERGENCY", "", msg.DriveName, 0)
 	})
 
@@ -497,6 +500,16 @@ func removeClient(id string) {
 
 func Send(message channels.SocketMessage) {
 	for _, client := range connectedClients.Clients {
+		if message.Event == "drive_error_code" {
+			// SocketMessage.Code is `omitempty`, so a cleared error (code 0)
+			// would reach the UI with no "code" field at all and the Drive
+			// Error box would keep its old value. Send the same explicit
+			// {code: N} shape the on-connect handler already uses.
+			client.Channel.Emit(message.Event, struct {
+				Code int `json:"code"`
+			}{Code: message.Code})
+			continue
+		}
 		client.Channel.Emit(message.Event, message)
 	}
 }

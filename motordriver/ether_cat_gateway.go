@@ -12,6 +12,7 @@ import (
 	ethercatDevice "EtherCAT/ethercatdevicedatatypes"
 	"EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
+	"EtherCAT/rotaryabs"
 	"errors"
 	"fmt"
 	"sync"
@@ -130,6 +131,28 @@ type MasterDevice struct {
 	// not per-cycle PDO writes. See triggerMultiTurnReset() in reset.go.
 	desiredOpMode         atomic.Int32 // S8 stored in low bits
 	desiredTargetPosition atomic.Int32
+
+	// ppTarget packs the Profile Position set-point read by the cyclic task:
+	// low 32 bits = 0x607A value, bit 32 = relative move (controlword bit 6).
+	// Value and flag MUST travel together: a relative flag paired with an
+	// absolute "hold at actual" value (or the reverse) would command a huge
+	// move. Always write it through SetTargetPositionPDO/SetRelativeTargetPDO.
+	ppTarget atomic.Uint64
+
+	// ── Absolute mode 4 (Pr0.15 = 4, infinite rotation) ───────────────────
+	// AbsCfg is copied from Device.AbsEncoder at startup.
+	AbsCfg rotaryabs.Config
+	// absTracker is owned by the PDO cyclic goroutine only.
+	absTracker *rotaryabs.Tracker
+	// LogicalPos is the continuous 64-bit position derived from 0x6064 by
+	// absTracker. Valid when logicalReady is true. All modulo-mode motion
+	// maths uses it instead of the raw 32-bit PDOPos.
+	LogicalPos   atomic.Int64
+	logicalReady atomic.Bool
+	// absSetupErr, when non-empty, blocks absolute positioning (program
+	// moves, Zero Ref) for this axis. Jog is still allowed.
+	absSetupMu  sync.Mutex
+	absSetupErr string
 	currentTargetPosition atomic.Int32
 	ppSetpointPending     atomic.Bool // one-shot pulse for Profile Position new set-point (bit4)
 	// posMoveAborted: set to true by emergency() when it cancels an in-flight PP move.
@@ -382,14 +405,110 @@ func (d *MasterDevice) EnablePosPDO(enabled bool) {
 }
 
 // SetTargetPositionPDO sets the goal position for the cyclic position ramp.
+//
+// The target is ABSOLUTE (controlword bit 6 = 0). Every "hold at actual
+// position" call in the reset/fault paths goes through here, so those paths
+// can never inherit the relative flag of a previous modulo-mode move.
 func (d *MasterDevice) SetTargetPositionPDO(targetPosition int32) error {
 	if !d.PdoPosReady {
 		return fmt.Errorf("SetTargetPositionPDO: PdoPosReady=false — RxPDO not configured")
 	}
 	d.desiredTargetPosition.Store(targetPosition)
+	d.ppTarget.Store(packPPTarget(targetPosition, false))
 	// ensure next cyclic tick triggers a new set-point pulse (PP mode)
 	d.ppSetpointPending.Store(true)
 	return nil
+}
+
+// SetRelativeTargetPDO arms a RELATIVE Profile Position move of delta
+// command units (controlword bit 6 = 1). Used in absolute mode 4 only.
+// How the drive measures "relative" is set by 0x60F2 (2 = from 0x6064),
+// which is verified at startup.
+func (d *MasterDevice) SetRelativeTargetPDO(delta int32) error {
+	if !d.PdoPosReady {
+		return fmt.Errorf("SetRelativeTargetPDO: PdoPosReady=false — RxPDO not configured")
+	}
+	d.desiredTargetPosition.Store(delta)
+	d.ppTarget.Store(packPPTarget(delta, true))
+	d.ppSetpointPending.Store(true)
+	return nil
+}
+
+func packPPTarget(value int32, relative bool) uint64 {
+	v := uint64(uint32(value))
+	if relative {
+		v |= 1 << 32
+	}
+	return v
+}
+
+// loadPPTarget returns the set-point value and whether it is relative.
+func (d *MasterDevice) loadPPTarget() (int32, bool) {
+	v := d.ppTarget.Load()
+	return int32(uint32(v)), v&(1<<32) != 0
+}
+
+// moduloMode reports whether this axis runs the Pr0.15 = 4 maths.
+func (d *MasterDevice) moduloMode() bool { return d.AbsCfg.Enabled() }
+
+// positionForMath returns the position all motion maths must use: the
+// continuous logical position in modulo mode, the raw 0x6064 otherwise.
+func (d *MasterDevice) positionForMath() int64 {
+	if d.moduloMode() && d.logicalReady.Load() {
+		return d.LogicalPos.Load()
+	}
+	return int64(d.PDOPos.Load())
+}
+
+// updateLogicalPosition is called by the PDO cyclic goroutine after every
+// 0x6064 read. Cheap: a few integer operations, no allocation.
+func (d *MasterDevice) updateLogicalPosition(raw int32) {
+	if !d.moduloMode() {
+		return
+	}
+	if d.absTracker == nil {
+		d.absTracker = rotaryabs.NewTracker(d.AbsCfg.Modulo())
+	}
+	logical, wrapped := d.absTracker.Update(raw)
+	d.LogicalPos.Store(logical)
+	if !d.logicalReady.Load() {
+		d.logicalReady.Store(true)
+		if raw < 0 || int64(raw) >= d.AbsCfg.Modulo() {
+			// In Pr0.15 = 4 the power-up position must be inside the
+			// multi-turn window. Outside it means the drive is not really in
+			// mode 4 or Pr6.88 / the electronic gear disagree with the YAML.
+			logger.Warn(fmt.Sprintf("[ABS-MODE4] %s: first 0x6064=%d is outside [0,%d) — check Pr0.15/Pr6.88/electronic gear",
+				d.Name, raw, d.AbsCfg.Modulo()))
+		}
+	}
+	if wrapped {
+		// Rare event (once per Pr6.88+1 motor revolutions); logging it gives
+		// commissioning proof of where the drive wraps 0x6064.
+		logger.Info(fmt.Sprintf("[ABS-MODE4] %s: position seam crossed raw=%d jump=%d crossings=%d logical=%d",
+			d.Name, raw, d.absTracker.LastJump, d.absTracker.Wraps, logical))
+	}
+}
+
+// resetLogicalPosition makes the tracker re-seed from the next raw sample
+// (called when the cyclic task (re)starts).
+func (d *MasterDevice) resetLogicalPosition() {
+	d.logicalReady.Store(false)
+	if d.absTracker != nil {
+		d.absTracker.Reset()
+	}
+}
+
+// AbsSetupError returns the reason absolute positioning is blocked, or "".
+func (d *MasterDevice) AbsSetupError() string {
+	d.absSetupMu.Lock()
+	defer d.absSetupMu.Unlock()
+	return d.absSetupErr
+}
+
+func (d *MasterDevice) setAbsSetupError(msg string) {
+	d.absSetupMu.Lock()
+	d.absSetupErr = msg
+	d.absSetupMu.Unlock()
 }
 
 // ============================================================

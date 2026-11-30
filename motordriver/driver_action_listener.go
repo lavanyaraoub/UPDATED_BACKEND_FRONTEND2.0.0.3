@@ -3,6 +3,7 @@ package motordriver
 //Listen for any action request on Motor to perform from the client. For e.g. reset, zero reference, etc
 
 import (
+	"EtherCAT/rotaryabs"
 	channels "EtherCAT/channels"
 	logger "EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
@@ -158,6 +159,8 @@ func listenDriverAction() {
 			notifyDriverStatus("shortest_path_enable", msg.Value, device)
 
 		case channels.EMERGENCY:
+			// Idempotent: normally already latched by the socket/CMM handler.
+			channels.TriggerEmergency()
 			device := getDeviceForAction(msg)
 			if device == nil {
 				continue
@@ -290,18 +293,24 @@ func captureStableEncoderPosition(device *MasterDevice) (int32, error) {
 	// EtherCAT domain time to publish several frames with the new origin first.
 	time.Sleep(300 * time.Millisecond)
 	deadline := time.Now().Add(3 * time.Second)
-	previous := int64(device.PDOPos.Load())
+	// In absolute mode 4 compare the continuous logical position: a raw value
+	// jittering across the 0 / modulo seam would otherwise never look stable.
+	modulo := device.AbsCfg.Modulo()
+	previous := device.positionForMath()
 	stable := 0
 	for time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
-		current := int64(device.PDOPos.Load())
-		drift := current - previous
-		if drift < 0 {
-			drift = -drift
-		}
+		current := device.positionForMath()
+		drift := rotaryabs.Abs64(current - previous)
 		if drift <= stableDrift {
 			stable++
 			if stable >= stableSamples {
+				if modulo > 0 {
+					// Store the origin inside the drive's absolute window
+					// [0, modulo). It fits int32 (modulo is validated) and is
+					// congruent with both the raw and logical position.
+					return int32(rotaryabs.Mod(current, modulo)), nil
+				}
 				return int32(current), nil
 			}
 		} else {
@@ -319,6 +328,10 @@ func homingAposFromOffset(device *MasterDevice, encoderOrigin int32) (int32, err
 	ds := settings.GetDriverSettings(device.Name)
 	offsetPulses := int64(math.Round(float64(ds.HomingOffset) * float64(device.Device.DriveXRatio)))
 	home := int64(encoderOrigin) + offsetPulses
+	if m := device.AbsCfg.Modulo(); m > 0 {
+		// Absolute mode 4: keep the home count inside [0, modulo).
+		home = rotaryabs.Mod(home, m)
+	}
 	if home < int64(-1<<31) || home > int64(1<<31-1) {
 		return 0, fmt.Errorf("home pulse target overflow: origin=%d offset=%d", encoderOrigin, offsetPulses)
 	}
@@ -326,6 +339,13 @@ func homingAposFromOffset(device *MasterDevice, encoderOrigin int32) (int32, err
 }
 
 func captureAndSaveHomingCalibration(device *MasterDevice) (int32, int32, error) {
+	if device != nil && device.moduloMode() {
+		if msg := device.AbsSetupError(); msg != "" {
+			// Never stamp a calibration as "captured in Pr0.15 = 4" when the
+			// drive was not verified to be in that setup.
+			return 0, 0, fmt.Errorf("absolute encoder setup not verified, home not saved: %s", msg)
+		}
+	}
 	encoderOrigin, err := captureStableEncoderPosition(device)
 	if err != nil {
 		return 0, 0, err
@@ -334,7 +354,10 @@ func captureAndSaveHomingCalibration(device *MasterDevice) (int32, int32, error)
 	if err != nil {
 		return 0, 0, err
 	}
-	if err := settings.SaveHomingCalibration(device.Name, encoderOrigin, machineHome, device.Device.DriveXRatio); err != nil {
+	// Record the absolute frame ("" for linear axes) so a calibration from a
+	// different Pr0.15 setup is never silently reused.
+	if err := settings.SaveHomingCalibrationInFrame(device.Name, encoderOrigin, machineHome,
+		device.Device.DriveXRatio, device.AbsCfg.Frame()); err != nil {
 		return 0, 0, err
 	}
 	device.AposCorrection.Store(0)
@@ -347,7 +370,7 @@ func captureAndSaveHomingCalibration(device *MasterDevice) (int32, int32, error)
 func recalculateCalibratedHomes() {
 	for _, device := range getMasterDevices() {
 		ds := settings.GetDriverSettings(device.Name)
-		if !ds.HomingValid {
+		if !homeCalibrationValid(device, ds) {
 			continue
 		}
 		machineHome, err := homingAposFromOffset(device, ds.EncoderZeroApos)

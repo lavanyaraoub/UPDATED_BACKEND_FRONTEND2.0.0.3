@@ -1,7 +1,9 @@
 package motordriver
 
 import (
+	channels "EtherCAT/channels"
 	helper "EtherCAT/helper"
+	"EtherCAT/rotaryabs"
 	logger "EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
 	settings "EtherCAT/settings"
@@ -9,6 +11,10 @@ import (
 	"fmt"
 	"time"
 )
+
+// errEmergencyActive is returned by every motion entry point while the
+// emergency latch is set. It is cleared only by the operator Reset.
+var errEmergencyActive = errors.New("emergency active: motion blocked until Reset")
 
 const (
 	// The previous 500-count gate could itself exceed the complete indexing
@@ -59,6 +65,10 @@ func nonReverseDir(masterDevice *MasterDevice) error {
 // to use the saved Machine Parameters value while the new frontend can supply
 // its live speedometer value for this jog only.
 func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...float64) error {
+	if channels.EmergencyActive() {
+		logger.Warn("[JOG] rejected: emergency is active — press Reset to re-enable motion")
+		return errEmergencyActive
+	}
 	driverStatus := getCurrentDriverStatus(masterDevice.Device.Name)
 	if isMotionBlockedByPotNotLimit(driverStatus, direction) {
 		logger.Error("pot/not exceeded, exiting from move command")
@@ -158,7 +168,7 @@ func StopJog(masterDevice *MasterDevice) error {
 	// own 0x6084 decel ramp time to bring the motor fully to rest before
 	// the cyclic standby branch takes over.
 	masterDevice.desiredTargetVelocity.Store(0)
-	time.Sleep(250 * time.Millisecond)
+	waitForJogStandstill(masterDevice)
 
 	// Cut jog mode — cyclic standby (Mode 3 vel=0) takes over immediately.
 	// No hardware mode switch: drive stays in Mode 3 throughout.
@@ -351,6 +361,23 @@ func freeRotate(masterDevice *MasterDevice, valueinDegree float64) error {
 // doRotate function which power on and rotate to a degree, it waits for declamping and clamping.
 func doRotate(masterDevice *MasterDevice, valueinDegree float64) error {
 	delta := getPulsesFromDegree(masterDevice, helper.RoundFloatTo3(valueinDegree))
+
+	if masterDevice.moduloMode() {
+		// Absolute mode 4: send the distance itself as a relative PP move.
+		// There is no absolute 32-bit target to overflow.
+		if !rotaryabs.FitsInt32(delta) {
+			return fmt.Errorf("relative move too long for one command: delta=%d", delta)
+		}
+		start := masterDevice.positionForMath()
+		logger.Info("[PDO-PP REL mode4] delta=", delta, " logical=", start, " raw=", masterDevice.PDOPos.Load())
+		return runPositionMove(masterDevice, positionMove{
+			relative:    true,
+			value:       int32(delta),
+			expectFinal: start + delta,
+			kind:        "REL",
+		})
+	}
+
 	actual := int64(masterDevice.PDOPos.Load())
 	goal64 := actual + delta
 	if goal64 < int64(-1<<31) || goal64 > int64(1<<31-1) {
@@ -367,10 +394,77 @@ func doRotateToAbsoluteGoal(masterDevice *MasterDevice, goal int32) error {
 	return runPositionGoal(masterDevice, goal, "ABS")
 }
 
-// runPositionGoal contains the common PDO motion, settle and clamp sequence.
+// executeAbsolutePlan runs a plan from calculateAbsoluteGoalPlan.
+//
+// Linear axes: the goal is sent as the absolute 0x607A value, exactly as
+// before.
+//
+// Absolute mode 4: the goal lives in the continuous logical frame. It is
+// converted to a relative distance from the logical position right now
+// (normally identical to the planning position; any servo jitter since
+// planning is absorbed here), and sent with controlword bit 6 set.
+func executeAbsolutePlan(masterDevice *MasterDevice, plan rotaryabs.GoalPlan, kind string) error {
+	if plan.Modulo <= 0 {
+		if !rotaryabs.FitsInt32(plan.Goal) {
+			return fmt.Errorf("absolute target overflow: goal=%d", plan.Goal)
+		}
+		return runPositionGoal(masterDevice, int32(plan.Goal), kind)
+	}
+	now := masterDevice.positionForMath()
+	delta := plan.Goal - now
+	if !rotaryabs.FitsInt32(delta) {
+		return fmt.Errorf("relative travel overflow: goal=%d now=%d", plan.Goal, now)
+	}
+	logger.Info("[PDO-PP ABS mode4] kind=", kind,
+		" goal(logical)=", plan.Goal,
+		" planned=", plan.PlanRaw,
+		" now=", now,
+		" delta=", delta,
+		" raw=", masterDevice.PDOPos.Load())
+	return runPositionMove(masterDevice, positionMove{
+		relative:    true,
+		value:       int32(delta),
+		expectFinal: plan.Goal,
+		kind:        kind,
+	})
+}
+
+// positionMove is one Profile Position command.
+type positionMove struct {
+	// relative selects controlword bit 6. value is then a distance.
+	relative bool
+	// value is the 0x607A content: absolute target or relative distance.
+	value int32
+	// expectFinal is where the axis should end, in the positionForMath frame.
+	expectFinal int64
+	kind        string
+}
+
+// runPositionGoal contains the common PDO motion, settle and clamp sequence
+// for an ABSOLUTE 0x607A target (linear axes).
+func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) error {
+	return runPositionMove(masterDevice, positionMove{
+		relative:    false,
+		value:       goal,
+		expectFinal: int64(goal),
+		kind:        targetKind,
+	})
+}
+
+// runPositionMove contains the common PDO motion, settle and clamp sequence.
 // Both relative auxiliary moves and fixed absolute indexing targets use the
 // same drive handshake and safety behavior.
-func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) error {
+func runPositionMove(masterDevice *MasterDevice, move positionMove) error {
+	// An emergency cancels every move and blocks new ones until Reset. This is
+	// the single choke point for all Profile Position moves (program lines,
+	// Zero Ref, step mode), so a move can never be started by a late-waking
+	// goroutine after the E-stop.
+	if channels.EmergencyActive() {
+		logger.Warn("[PDO-PP] rejected: emergency is active — press Reset to re-enable motion")
+		return errEmergencyActive
+	}
+	goal := move.value
+	targetKind := move.kind
 
 	if !(IsPDOActive() && masterDevice.PdoPosReady) {
 		return fmt.Errorf("PDO position mode not ready — SDO fallback removed")
@@ -394,13 +488,25 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 
 	// Store the new target before enabling PP output. Enabling first can let
 	// the 1 ms cyclic task latch the previous target during this small window.
-	if err := masterDevice.SetTargetPositionPDO(goal); err != nil {
-		return err
+	var setErr error
+	if move.relative {
+		setErr = masterDevice.SetRelativeTargetPDO(goal)
+	} else {
+		setErr = masterDevice.SetTargetPositionPDO(goal)
+	}
+	if setErr != nil {
+		return setErr
 	}
 	masterDevice.EnablePosPDO(true)
 
 	if err := hasTargetReached(masterDevice); err != nil {
 		masterDevice.EnablePosPDO(false)
+		if move.relative {
+			// Never leave a relative distance armed after an aborted move.
+			hold := masterDevice.PDOPos.Load()
+			masterDevice.desiredTargetPosition.Store(hold)
+			masterDevice.ppTarget.Store(packPPTarget(hold, false))
+		}
 		// ADD THIS LINE: Clear the running flag so the user can press Reset!
 		notifyDriverStatus("motor_running", "false", masterDevice)
 		return err
@@ -408,13 +514,12 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 
 	time.Sleep(positionSettleTime)
 	settledPosition := masterDevice.PDOPos.Load()
-	settledResidual := int64(goal) - int64(settledPosition)
-	if settledResidual < 0 {
-		settledResidual = -settledResidual
-	}
+	settledResidual := rotaryabs.Abs64(move.expectFinal - masterDevice.positionForMath())
 	logger.Info("[PDO-PP SETTLED] drive=", masterDevice.Name,
 		" targetKind=", targetKind,
-		" goal=", goal,
+		" relative=", move.relative,
+		" setpoint=", goal,
+		" expectFinal=", move.expectFinal,
 		" actual=", settledPosition,
 		" residualPulses=", settledResidual,
 		" settleTime=", positionSettleTime)
@@ -423,6 +528,13 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 	// settled position has been logged, disable PP so the cyclic standby branch
 	// takes over on the next PDO tick.
 	masterDevice.EnablePosPDO(false)
+	if move.relative {
+		// Leave an ABSOLUTE "hold at actual" set-point behind so no later
+		// code path can re-trigger the relative distance by mistake. bit4 is
+		// not raised in standby, so this does not start a move.
+		masterDevice.desiredTargetPosition.Store(settledPosition)
+		masterDevice.ppTarget.Store(packPPTarget(settledPosition, false))
+	}
 	logger.Info("[POST-REACH] phase=PP_DISABLED drive=", masterDevice.Name,
 		" goal=", goal, " actual=", masterDevice.PDOPos.Load())
 
@@ -441,4 +553,63 @@ func runPositionGoal(masterDevice *MasterDevice, goal int32, targetKind string) 
 		" goal=", goal, " final=", masterDevice.PDOPos.Load())
 
 	return nil
+}
+
+
+// waitForJogStandstill waits until the drive has finished its own 0x6084
+// deceleration ramp after the jog velocity was set to zero.
+//
+// The fixed 250 ms wait used before was too short for higher jog feeds: with
+// 0x6084 = 1,200,000 counts/s^2, a jog at 624,000 counts/s needs ~520 ms to
+// stop. When jog mode was released early, the standby branch switched the A6
+// to PP (StandbyOpMode=1) holding the current actual position, which stopped
+// the table abruptly from mid-speed.
+//
+// Standstill = position changes by less than jogStillPulsesPerSample for
+// jogStillSamples consecutive 10 ms samples. The wait is bounded and also ends
+// on a drive fault or loss of PDO.
+func waitForJogStandstill(masterDevice *MasterDevice) {
+	const (
+		sampleInterval          = 10 * time.Millisecond
+		jogStillPulsesPerSample = int64(50) // < 5,000 counts/s
+		jogStillSamples         = 5         // 50 ms continuously still
+		minWait                 = 50 * time.Millisecond
+		maxWait                 = 5 * time.Second
+	)
+	start := time.Now()
+	// positionForMath: continuous position in absolute mode 4, so servo
+	// jitter across the 0 / modulo seam is not mistaken for motion.
+	// Identical to the raw 0x6064 for axes without absolute_encoder.
+	prev := masterDevice.positionForMath()
+	still := 0
+	for {
+		time.Sleep(sampleInterval)
+		if !IsPDOActive() {
+			return
+		}
+		if uint16(masterDevice.PDOStatus.Load()&0xFFFF)&0x0008 != 0 {
+			logger.Warn("[PDO] StopJog: drive fault while decelerating, driver:", masterDevice.Name)
+			return
+		}
+		cur := masterDevice.positionForMath()
+		delta := cur - prev
+		if delta < 0 {
+			delta = -delta
+		}
+		prev = cur
+		if delta < jogStillPulsesPerSample {
+			still++
+		} else {
+			still = 0
+		}
+		elapsed := time.Since(start)
+		if still >= jogStillSamples && elapsed >= minWait {
+			logger.Info("[PDO] StopJog: standstill reached after ", elapsed, " driver:", masterDevice.Name)
+			return
+		}
+		if elapsed >= maxWait {
+			logger.Warn("[PDO] StopJog: standstill not confirmed after ", maxWait, ", releasing jog anyway. driver:", masterDevice.Name)
+			return
+		}
+	}
 }

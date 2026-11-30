@@ -2,6 +2,7 @@ package motordriver
 
 import (
 	helper "EtherCAT/helper"
+	"EtherCAT/rotaryabs"
 	"EtherCAT/logger"
 	settings "EtherCAT/settings"
 	"fmt"
@@ -29,7 +30,18 @@ func InitAposCorrection(driveName string) {
 		return
 	}
 	ds := settings.GetDriverSettings(driveName)
-	if !ds.HomingValid {
+	if dev.moduloMode() {
+		// Pr0.15 = 4: the drive reports a position inside the multi-turn
+		// window after every power-up; there is no sign-flip to correct.
+		dev.AposCorrection.Store(0)
+		if !homeCalibrationValid(dev, ds) {
+			logger.Warn("[ABS-MODE4] InitAposCorrection: no home calibration for this absolute frame (",
+				dev.AbsCfg.Frame(), ") on drive", driveName,
+				"— perform Multiturn Reset + Home Offset once after switching to Pr0.15=4")
+		}
+		return
+	}
+	if !homeCalibrationValid(dev, ds) {
 		dev.AposCorrection.Store(0)
 		logger.Info("InitAposCorrection: home calibration is not valid — perform multiturn reset and apply Home Offset:", driveName)
 		return
@@ -84,27 +96,120 @@ func getPulsesFromDegree(masterDevice *MasterDevice, degree float64) int64 {
 // It is used to select the equivalent full revolution without converting the
 // large absolute encoder counts to a floating-point value.
 func nearestIntegerQuotient(numerator, denominator int64) int64 {
-	if denominator <= 0 {
-		return 0
-	}
-	if numerator >= 0 {
-		return (numerator + denominator/2) / denominator
-	}
-	return -((-numerator + denominator/2) / denominator)
+	return rotaryabs.NearestIntegerQuotient(numerator, denominator)
 }
 
-// calculateFixedAbsoluteGoal converts an application-level absolute angle into
-// one repeatable encoder target. currentRaw is used only to select which
-// equivalent revolution satisfies the signed CW/CCW path; it does not alter
-// the calibrated count assigned to the destination.
+// homeCalibrationValid reports whether the stored home calibration can be
+// used on this axis. Besides the homing_valid flag, the calibration must
+// have been captured in the same absolute frame: a home captured while the
+// drive was in Pr0.15 = 2 is meaningless after switching to Pr0.15 = 4 (and
+// vice versa), because the raw counts describe a different coordinate.
+func homeCalibrationValid(dev *MasterDevice, ds settings.DriverSettings) bool {
+	if !ds.HomingValid {
+		return false
+	}
+	if dev == nil {
+		return true
+	}
+	return ds.HomingAbsFrame == dev.AbsCfg.Frame()
+}
+
+// homeCalibrationError explains why homeCalibrationValid is false.
+func homeCalibrationError(dev *MasterDevice, ds settings.DriverSettings) error {
+	if !ds.HomingValid {
+		return fmt.Errorf("absolute positioning requires a valid home calibration for %s; perform multiturn reset and apply Home Offset", dev.Name)
+	}
+	if dev != nil && ds.HomingAbsFrame != dev.AbsCfg.Frame() {
+		return fmt.Errorf("home calibration for %s was captured in a different absolute-encoder setup (saved %q, drive now %q); perform Multiturn Reset and apply Home Offset again",
+			dev.Name, ds.HomingAbsFrame, dev.AbsCfg.Frame())
+	}
+	return nil
+}
+
+// calculateAbsoluteGoalPlan converts an application-level absolute angle
+// into one repeatable encoder target.
+//
+// Linear axes (no absolute_encoder block): identical maths and result to the
+// previous calculateFixedAbsoluteGoal — the goal is an absolute 0x607A value
+// and must fit int32.
+//
+// Absolute mode 4 axes: the plan is built on the continuous logical position
+// (no 32-bit limit, no seam) and the goal must be sent as a relative move
+// (see executeAbsolutePlan). Only the travel has to fit int32.
 //
 // signedPath is the existing path planner's result:
-//   positive = the currently configured CW direction
-//   negative = the currently configured CCW direction
+//
+//	positive = the currently configured CW direction
+//	negative = the currently configured CCW direction
 //
 // directionalBacklash must already be zero for CW or the configured positive
 // backlash magnitude for CCW. The same compensation is included in both the
 // canonical target and the approximate path target, so it is applied once.
+func calculateAbsoluteGoalPlan(
+	masterDevice *MasterDevice,
+	destination float64,
+	signedPath float64,
+	pitchError float64,
+	directionalBacklash float64,
+) (rotaryabs.GoalPlan, error) {
+	if masterDevice == nil {
+		return rotaryabs.GoalPlan{}, fmt.Errorf("calculateFixedAbsoluteGoal: nil device")
+	}
+	if math.IsNaN(destination) || math.IsInf(destination, 0) ||
+		math.IsNaN(signedPath) || math.IsInf(signedPath, 0) ||
+		math.IsNaN(pitchError) || math.IsInf(pitchError, 0) ||
+		math.IsNaN(directionalBacklash) || math.IsInf(directionalBacklash, 0) {
+		return rotaryabs.GoalPlan{}, fmt.Errorf("calculateFixedAbsoluteGoal: non-finite motion value")
+	}
+
+	if msg := masterDevice.AbsSetupError(); msg != "" {
+		return rotaryabs.GoalPlan{}, fmt.Errorf("absolute positioning blocked for %s: %s", masterDevice.Name, msg)
+	}
+	driverSettings := settings.GetDriverSettings(masterDevice.Name)
+	if err := homeCalibrationError(masterDevice, driverSettings); err != nil {
+		return rotaryabs.GoalPlan{}, err
+	}
+
+	ratio := int64(masterDevice.Device.DriveXRatio)
+	if ratio <= 0 {
+		return rotaryabs.GoalPlan{}, fmt.Errorf("absolute positioning requires a positive drive_x_ratio for %s", masterDevice.Name)
+	}
+	modulo := masterDevice.AbsCfg.Modulo()
+	if modulo > 0 && !masterDevice.logicalReady.Load() {
+		return rotaryabs.GoalPlan{}, fmt.Errorf("absolute positioning for %s: PDO position not yet available", masterDevice.Name)
+	}
+
+	current := masterDevice.positionForMath()
+	homeRaw := int64(driverSettings.HomingApos) + int64(masterDevice.AposCorrection.Load())
+
+	plan, err := rotaryabs.PlanAbsoluteGoal(
+		homeRaw, current, ratio,
+		destination+pitchError-directionalBacklash,
+		signedPath+pitchError-directionalBacklash,
+		modulo,
+	)
+	if err != nil {
+		return plan, fmt.Errorf("%s: %w", masterDevice.Name, err)
+	}
+
+	logger.Info("[ABS-POS] drive=", masterDevice.Name,
+		" mode4=", modulo > 0,
+		" home=", homeRaw,
+		" current=", current,
+		" raw=", masterDevice.PDOPos.Load(),
+		" destination=", destination,
+		" signedPath=", signedPath,
+		" pitch=", pitchError,
+		" backlash=", directionalBacklash,
+		" goal=", plan.Goal,
+		" delta=", plan.Travel())
+
+	return plan, nil
+}
+
+// calculateFixedAbsoluteGoal is the legacy int32 API kept for callers and
+// tests of linear axes. In absolute mode 4 there is no meaningful absolute
+// 32-bit target, so it returns an error there; use calculateAbsoluteGoalPlan.
 func calculateFixedAbsoluteGoal(
 	masterDevice *MasterDevice,
 	destination float64,
@@ -112,68 +217,14 @@ func calculateFixedAbsoluteGoal(
 	pitchError float64,
 	directionalBacklash float64,
 ) (int32, error) {
-	if masterDevice == nil {
-		return 0, fmt.Errorf("calculateFixedAbsoluteGoal: nil device")
+	if masterDevice != nil && masterDevice.moduloMode() {
+		return 0, fmt.Errorf("calculateFixedAbsoluteGoal: %s runs absolute mode 4; use calculateAbsoluteGoalPlan", masterDevice.Name)
 	}
-	if math.IsNaN(destination) || math.IsInf(destination, 0) ||
-		math.IsNaN(signedPath) || math.IsInf(signedPath, 0) ||
-		math.IsNaN(pitchError) || math.IsInf(pitchError, 0) ||
-		math.IsNaN(directionalBacklash) || math.IsInf(directionalBacklash, 0) {
-		return 0, fmt.Errorf("calculateFixedAbsoluteGoal: non-finite motion value")
+	plan, err := calculateAbsoluteGoalPlan(masterDevice, destination, signedPath, pitchError, directionalBacklash)
+	if err != nil {
+		return 0, err
 	}
-
-	driverSettings := settings.GetDriverSettings(masterDevice.Name)
-	if !driverSettings.HomingValid {
-		return 0, fmt.Errorf("absolute positioning requires a valid home calibration for %s; perform multiturn reset and apply Home Offset", masterDevice.Name)
-	}
-
-	ratio := int64(masterDevice.Device.DriveXRatio)
-	if ratio <= 0 {
-		return 0, fmt.Errorf("absolute positioning requires a positive drive_x_ratio for %s", masterDevice.Name)
-	}
-	countsPerRevolution := int64(360) * ratio
-
-	currentRaw := int64(masterDevice.PDOPos.Load())
-	homeRaw := int64(driverSettings.HomingApos) + int64(masterDevice.AposCorrection.Load())
-
-	compensatedDestination := destination + pitchError - directionalBacklash
-	canonicalTarget := homeRaw + int64(math.Round(compensatedDestination*float64(ratio)))
-
-	// Preserve the old path planner's CW/CCW decision. This approximate goal
-	// identifies the desired encoder revolution only; it is never sent to the
-	// drive. The final goal always comes from homeRaw + calibrated offset.
-	compensatedPath := signedPath + pitchError - directionalBacklash
-	approximateGoal := currentRaw + int64(math.Round(compensatedPath*float64(ratio)))
-	revolution := nearestIntegerQuotient(
-		approximateGoal-canonicalTarget,
-		countsPerRevolution,
-	)
-	absoluteGoal := canonicalTarget + revolution*countsPerRevolution
-
-	const (
-		minInt32Target = int64(-1 << 31)
-		maxInt32Target = int64(1<<31 - 1)
-	)
-	if absoluteGoal < minInt32Target || absoluteGoal > maxInt32Target {
-		return 0, fmt.Errorf(
-			"absolute target overflow for %s: goal=%d allowed=[%d,%d]",
-			masterDevice.Name, absoluteGoal, minInt32Target, maxInt32Target,
-		)
-	}
-
-	logger.Info("[ABS-POS] drive=", masterDevice.Name,
-		" home=", homeRaw,
-		" current=", currentRaw,
-		" destination=", destination,
-		" signedPath=", signedPath,
-		" pitch=", pitchError,
-		" backlash=", directionalBacklash,
-		" canonical=", canonicalTarget,
-		" revolution=", revolution,
-		" goal=", absoluteGoal,
-		" delta=", absoluteGoal-currentRaw)
-
-	return int32(absoluteGoal), nil
+	return int32(plan.Goal), nil
 }
 
 /*
@@ -183,29 +234,49 @@ currentPosition returns the angle in degree based on the postion value received 
 	pos: position received from driver, this will be in pulses
 */
 func currentPosition(pos int32, driveXRatio int, driveName string) (float64, float64) {
+	return currentPositionFromCounts(int64(pos), driveXRatio, driveName)
+}
+
+// devicePositionCounts returns the position counts to convert into degrees
+// for a PDO-driven axis: the logical position in absolute mode 4, the raw
+// 0x6064 otherwise.
+func devicePositionCounts(dev *MasterDevice) int64 {
+	return dev.positionForMath()
+}
+
+// currentPositionFromCounts is currentPosition on 64-bit counts. In absolute
+// mode 4 callers pass the logical position, which can exceed int32.
+func currentPositionFromCounts(pos int64, driveXRatio int, driveName string) (float64, float64) {
 	driverSettings := settings.GetDriverSettings(driveName)
-	// angleWithPitchError := float32(0.00)
+	if driveXRatio <= 0 {
+		return 0, 0
+	}
 
 	// FIX (multi-drive): use dev.AposCorrection instead of package-level global.
-	var correction int32
+	var correction int64
+	var dev *MasterDevice
 	for _, d := range getMasterDevices() {
 		if d.Name == driveName {
-			correction = d.AposCorrection.Load()
+			dev = d
+			correction = int64(d.AposCorrection.Load())
 			break
 		}
 	}
 	correctedPos := pos - correction
-	var drivePosition float64
-	if driverSettings.HomingValid {
+	perRev := int64(360) * int64(driveXRatio)
+	var relCounts int64
+	if homeCalibrationValid(dev, driverSettings) {
 		// HomingApos already includes the machine-specific Home Offset.
 		// Use the same fixed raw reference for display and absolute targets.
-		drivePosition = float64(correctedPos) - float64(driverSettings.HomingApos)
+		relCounts = correctedPos - int64(driverSettings.HomingApos)
 	} else {
 		// Compatibility display before the first calibrated multiturn reset.
-		driveOffset := driverSettings.HomingOffset * float32(driveXRatio)
-		drivePosition = float64(correctedPos) - float64(driveOffset)
+		driveOffset := int64(math.Round(float64(driverSettings.HomingOffset) * float64(driveXRatio)))
+		relCounts = correctedPos - driveOffset
 	}
-	drivePosition = drivePosition / float64(driveXRatio)
+	// Reduce in integers first: exact for any 64-bit count, no float loss.
+	relCounts = rotaryabs.Mod(relCounts, perRev)
+	drivePosition := float64(relCounts) / float64(driveXRatio)
 	drivePosition = math.Mod(float64(drivePosition), 360)
 	if drivePosition < 0 {
 		drivePosition = drivePosition + 360

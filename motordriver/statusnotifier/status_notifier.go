@@ -88,8 +88,23 @@ func AlarmCleared() {
 			return
 		}
 	}
-	currentErrorCode.Store(0)
+	ClearDriveError()
 	Alarm(cleared)
+}
+
+// ClearDriveError forgets the cached numeric drive error and tells the UI to
+// clear its Drive Error box.
+//
+// Alarm("No Alarms") only changes the alarm text; it does NOT touch the cached
+// error code. That cache is what the server sends back whenever a client asks
+// get_current_alarm (page focus, reconnect), so after a hardware emergency the
+// UI kept getting code 87 again even though the drive had recovered. Any path
+// that declares the drive healthy (system Reset, alarm poller) must call this.
+// DriverError(0) publishes code 0 and does nothing else (no alarm text, no
+// stop request).
+func ClearDriveError() {
+	currentErrorCode.Store(0)
+	getDriverStatusNotifier().DriverError(0)
 }
 
 // GetCurrentErrorCode returns the last raw error code integer sent via DriverError().

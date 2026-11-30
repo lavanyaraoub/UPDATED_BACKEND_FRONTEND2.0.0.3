@@ -220,6 +220,17 @@ func InitMaster() error {
 				if profile.Motion.RPMConst > 0 && profile.Motion.DriveXRatio > 0 {
 					devices.Device[i].RPMConst = profile.Motion.RPMConst
 					devices.Device[i].DriveXRatio = profile.Motion.DriveXRatio
+					// Absolute encoder setup (Pr0.15 = 4 rework). Zero value when
+					// the drive YAML has no absolute_encoder block.
+					devices.Device[i].AbsEncoder = profile.Motion.AbsoluteEncoder.ToConfig()
+					if devices.Device[i].AbsEncoder.Mode != 0 {
+						logger.Info(fmt.Sprintf(
+							"[AUTO-DISCOVER] Axis %s absolute encoder: Pr0.15=%d Pr6.88=%d modulo=%d counts verify=%v",
+							dev.Name, devices.Device[i].AbsEncoder.Mode,
+							devices.Device[i].AbsEncoder.MultiTurnUpperLimit,
+							devices.Device[i].AbsEncoder.ModuloCounts,
+							devices.Device[i].AbsEncoder.VerifyParameters))
+					}
 					logger.Info(fmt.Sprintf(
 						"[AUTO-DISCOVER] Axis %s motion params injected — rpm_const=%d drive_x_ratio=%d",
 						dev.Name, profile.Motion.RPMConst, profile.Motion.DriveXRatio))
@@ -301,6 +312,7 @@ func InitMaster() error {
 			Name:     i.Name,
 			Device:   i,
 			Driver:   GetDriverForType(i.DriveType),
+			AbsCfg:   i.AbsEncoder,
 		}
 		masterDevices = append(masterDevices, masterDevice)
 
@@ -309,6 +321,14 @@ func InitMaster() error {
 			driverConnectionStatus = "ERROR"
 			statusnotifier.DriverStatus(i.Name, "0")
 			return configErr
+		}
+
+		// Absolute mode 4: validate the YAML block and read Pr0.15 / Pr6.88 /
+		// 0x60F2 back (after configure wrote 0x60F2, before PDO activation).
+		// A problem blocks absolute positioning on this axis only.
+		if absMsg := applyAbsoluteEncoderConfig(masterDevice); absMsg != "" {
+			masterDevice.setAbsSetupError(absMsg)
+			logger.Error("[ABS-MODE4] ", i.Name, ": ", absMsg)
 		}
 
 		drvSettings := settings.GetDriverSettings(masterDevice.Name)
@@ -370,6 +390,7 @@ func InitMaster() error {
 
 	initListeners(masterDevices, pdoOK)
 	notifyStartupDriveFaults(masterDevices)
+	reportAbsoluteEncoderState(masterDevices)
 
 	time.Sleep(500 * time.Millisecond)
 	driverConnectionStatus = "SUCCESS"

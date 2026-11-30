@@ -84,7 +84,7 @@ clean:
 
 ## test-unit: run unit tests
 test-unit:
-	go test -tags=unit ./motordriver/... ./helper/... ./configparser/... ./datatypes/... ./executors/... ./channels ./settings ./clientcommunication -count=1 -v
+	go test -tags=unit ./rotaryabs ./motordriver/... ./helper/... ./configparser/... ./datatypes/... ./executors/... ./channels ./settings ./clientcommunication -count=1 -v
 
 ## test-integration: run integration tests with fakes only
 test-integration:
@@ -96,7 +96,7 @@ test-e2e:
 
 ## test-coverage: run safe coverage reports
 test-coverage:
-	go test -tags=unit ./motordriver/... ./helper/... ./configparser/... ./datatypes/... ./executors/... ./settings/... ./channels ./clientcommunication -coverprofile=coverage-unit.out
+	go test -tags=unit ./rotaryabs ./motordriver/... ./helper/... ./configparser/... ./datatypes/... ./executors/... ./settings/... ./channels ./clientcommunication -coverprofile=coverage-unit.out
 	go test -tags=integration ./executors ./configparser ./restapi ./settings ./commands/moveRotary ./commands/g90 ./commands/g91 ./commands/m30 ./commands/m99 ./commands/g68 ./commands/g69 ./commands/g01 ./commands/loopStart ./commands/loopEnd ./commands/workoffset ./commands/invalidCommand ./commands/divide360 ./commands/g0 ./commands/g17 ./commands/rpm ./commands/delay ./commands/divide360EnableDisable -coverprofile=coverage-integration.out
 	@echo "Coverage files written: coverage-unit.out coverage-integration.out"
 	@echo "Open with: go tool cover -html=coverage-unit.out"
