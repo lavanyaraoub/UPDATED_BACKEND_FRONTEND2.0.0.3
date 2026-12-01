@@ -9,6 +9,9 @@ import (
 // Valid=false must never advance a motion handshake or completion timer.
 // LastValidAt is retained across incomplete working counters.
 type PDOFeedbackSnapshot struct {
+	LogicalPosition, WrapCrossings int64
+	TrackingEpoch uint64
+	TrackingValid bool
 	Sequence                               uint64
 	CapturedAt, LastValidAt                time.Time
 	LastInvalidAt, LastEndpointViolationAt time.Time
@@ -25,6 +28,9 @@ type PDOFeedbackSnapshot struct {
 // A single cyclic writer publishes without allocating or taking a mutex.
 // Every payload field is atomic, including during a failed reader attempt.
 type pdoFeedbackCache struct {
+	logical, crossings atomic.Int64
+	trackingEpoch atomic.Uint64
+	trackingValid atomic.Bool
 	sequence                   atomic.Uint64
 	captured, lastValid        atomic.Int64
 	lastInvalid, lastViolation atomic.Int64
@@ -35,6 +41,10 @@ type pdoFeedbackCache struct {
 
 func (c *pdoFeedbackCache) publish(s PDOFeedbackSnapshot) {
 	c.sequence.Add(1)
+	c.logical.Store(s.LogicalPosition)
+	c.crossings.Store(s.WrapCrossings)
+	c.trackingEpoch.Store(s.TrackingEpoch)
+	c.trackingValid.Store(s.TrackingValid)
 	c.captured.Store(s.CapturedAt.UnixNano())
 	if s.Valid {
 		c.lastValid.Store(s.CapturedAt.UnixNano())
@@ -62,6 +72,8 @@ func (c *pdoFeedbackCache) load() (PDOFeedbackSnapshot, bool) {
 			continue
 		}
 		s := PDOFeedbackSnapshot{
+			LogicalPosition: c.logical.Load(), WrapCrossings: c.crossings.Load(),
+			TrackingEpoch: c.trackingEpoch.Load(), TrackingValid: c.trackingValid.Load(),
 			Sequence: before, CapturedAt: time.Unix(0, c.captured.Load()),
 			Position: c.position.Load(), Status: uint16(c.status.Load()),
 			ErrorCode: uint16(c.errorCode.Load()), Mode: int8(c.mode.Load()),

@@ -60,6 +60,7 @@ func (ucam UCAMNotifier) DriverError(errorCode int) {
 	errString := configparser.GetErrorString(strconv.Itoa(errID))
 	//errId 87 is when hardware emergency activated.
 	if errID == 87 {
+		channels.TriggerEmergency()
 		logger.Trace("hardware emergency activated")
 		channels.WriteCommandExecInput("stop_prog_exec", "")
 	}

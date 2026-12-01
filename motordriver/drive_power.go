@@ -1,6 +1,8 @@
 package motordriver
 
 import (
+	"EtherCAT/channels"
+	"fmt"
 	"EtherCAT/ethercatdevicedatatypes"
 	logger "EtherCAT/logger"
 	"time"
@@ -53,6 +55,7 @@ func PowerOn(masterDevice *MasterDevice) error {
 // When PDO is active, drive enable is managed by the CiA-402 state machine;
 // this function just notifies the UI that the drive is on.
 func FastPowerOn(masterDevice *MasterDevice) error {
+	if channels.MotionInterlocked() { return fmt.Errorf("power-on blocked by emergency/reset") }
 	logger.Trace("fast poweron driver: ", masterDevice.Name)
 
 	if IsPDOActive() {
@@ -220,69 +223,21 @@ func emergencyRampStop(d *MasterDevice) {
 	logger.Info("[PDO] emergencyRampStop: motor stopped at pos=", restPos)
 }
 
-// emergency triggers an emergency stop.
-//
-// When PDO is active this function uses a two-phase approach:
-//
-//	Phase 1 – Fast software ramp-down (eliminates bounce-back jerk)
-//	  Root cause of bounce: simply zeroing velocity and waiting lets the
-//	  drive's internal ramp overshoot the stopping point. CSP standby then
-//	  locks onto the overshot position and the position controller corrects
-//	  back, producing a visible jerk. emergencyRampStop() steps the velocity
-//	  down in 10 equal increments over 100 ms so the motor stops in-place.
-//	  The exact rest position is latched as the CSP target before jog is
-//	  disabled, so standby has nothing to correct.
-//
-//	Phase 2 – Fault reset / position hold
-//	  Once the motor is stationary, PDOFaultReset clears any latched fault
-//	  and parks the drive in CiA-402 standby.
+// emergency cancels motion on all axes. The cyclic owner issues Quick Stop
+// using the configured drive deceleration. Only operator Reset may recover.
 func emergency(masterDevice *MasterDevice) error {
-	logger.Trace("emergency activated ", masterDevice.Name)
-
+	channels.TriggerEmergency()
 	if IsPDOActive() {
 		for _, d := range masterDevices {
-			if d.Name == masterDevice.Name {
-				if d.IsJogEnabled() {
-					// Fast ramp-down: steps velocity to 0 smoothly, then
-					// locks the rest position before cutting jog mode.
-					emergencyRampStop(d)
-					d.EnableJogPDO(false)
-					logger.Warn("[PDO] emergency: jog stopped cleanly via ramp for driver:", masterDevice.Name)
-				}
-				if d.IsPosEnabled() {
-					// SAFE DECELERATION for PP mode:
-					//
-					// DO NOT call SetTargetPositionPDO(current) here.
-					//
-					// Root cause of 30-second hang:
-					//   SetTargetPositionPDO() sets ppSetpointPending=true, causing the
-					//   cyclic PP branch to fire a new set-point pulse (CW bit4=1).
-					//   The drive ACKs with SW bit12=1. hasTargetReached Phase 2 checks
-					//   bit10=1 AND bit12=0 — bit12=1 resets stableCount. After
-					//   EnablePosPDO(false) the cyclic switches to standby where
-					//   bit12 may stay HIGH, so Phase 2 never accumulates enough stable
-					//   readings and the goroutine holds motionMu for the full 30s timeout.
-					//
-					// Correct approach (matches old build):
-					//   1. Switch opMode to 3 (Profile Velocity) and set velocity=0.
-					//      The drive decelerates cleanly using its 0x6084 profile ramp.
-					//      No new set-point pulse, no bit12 interference.
-					//   2. EnablePosPDO(false) → cyclic standby takes over in Mode 3 vel=0.
-					//      No hardware mode switch occurs: drive was already in Mode 3
-					//      from step 1, so there is no correction-torque jerk.
-					//   3. Signal hasTargetReached via posMoveAborted to exit immediately.
-					d.desiredOpMode.Store(3)         // decel via drive's 0x6084 profile ramp
-					d.desiredTargetVelocity.Store(0) // target velocity = 0
-					d.posMoveAborted.Store(true)     // unblock hasTargetReached immediately
-					d.EnablePosPDO(false)            // cyclic standby (Mode 3) takes over
-					logger.Warn("[PDO] emergency: PP move aborted — decelerating via mode 3 ramp for driver:", masterDevice.Name)
-				}
-				break
-			}
+			if d == nil { continue }
+			d.posMoveAborted.Store(true)
+			d.desiredTargetVelocity.Store(0)
+			d.EnableJogPDO(false)
+			d.EnablePosPDO(false)
+			d.ppSetpointPending.Store(false)
+			notifyDriverStatus("motor_running", "false", d)
 		}
-
-		logger.Warn("[PDO] emergency: motion stopped cleanly, delegating to PDOFaultReset for driver:", masterDevice.Name)
-		PDOFaultReset(masterDevices)
+		logger.Warn("[PDO] emergency latched; cyclic Quick Stop requested; Reset required")
 		return nil
 	}
 

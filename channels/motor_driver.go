@@ -84,6 +84,7 @@ func DriveActionChannelReady() {
 
 //NotifyMotorDriver modules can call this function to notify action to motor driver
 func NotifyMotorDriver(action ActionType, value string, driveName string, direction int) {
+	if action == EMERGENCY { TriggerEmergency() }
 	if !isReady {
 		return
 	}

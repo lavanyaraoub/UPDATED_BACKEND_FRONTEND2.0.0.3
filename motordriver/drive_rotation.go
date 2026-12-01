@@ -1,6 +1,7 @@
 package motordriver
 
 import (
+	"EtherCAT/channels"
 	helper "EtherCAT/helper"
 	logger "EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
@@ -52,7 +53,8 @@ func nonReverseDir(masterDevice *MasterDevice) error {
 // to use the saved Machine Parameters value while the new frontend can supply
 // its live speedometer value for this jog only.
 func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...float64) error {
-	if masterDevice.posMoveAborted.Load() || systemResetInProgress.Load() {
+	motionSeq := channels.EmergencySeq()
+	if channels.MotionInterlocked() || masterDevice.posMoveAborted.Load() || systemResetInProgress.Load() {
 		return fmt.Errorf("[JOG] motion blocked until Reset")
 	}
 	driverStatus := getCurrentDriverStatus(masterDevice.Device.Name)
@@ -119,11 +121,18 @@ func ManualJog(masterDevice *MasterDevice, direction int, jogFeedOverride ...flo
 		" source=", jogFeedSource,
 		" drive=", masterDevice.Name)
 
+	if channels.MotionInterlocked() || motionSeq != channels.EmergencySeq() {
+		return fmt.Errorf("jog cancelled during preparation")
+	}
 	if err := masterDevice.SetJogPDOSetpoints(0x000F, 3, int32(rpm)); err != nil {
 		notifyDriverStatus("motor_running", "false", masterDevice)
 		return fmt.Errorf("[JOG] failed to set PDO setpoints: %w", err)
 	}
-	masterDevice.EnableJogPDO(true)
+	if channels.MotionInterlocked() || motionSeq != channels.EmergencySeq() {
+		notifyDriverStatus("motor_running", "false", masterDevice)
+		return fmt.Errorf("motion cancelled during preparation")
+	}
+	masterDevice.EnableJogPDO(true, motionSeq)
 
 	// Commit only after the PDO jog command has been accepted and enabled. A
 	// rejected jog must not change the direction used by the next position move.
@@ -184,7 +193,7 @@ func positionFeedbackStateError(d *MasterDevice, clampComplete bool) error {
 	if !IsPDOActive() || !d.PdoPosReady {
 		return fmt.Errorf("[PDO-PP] position feedback unavailable")
 	}
-	if d.posMoveAborted.Load() || systemResetInProgress.Load() || (!clampComplete && !d.IsPosEnabled()) {
+	if channels.MotionInterlocked() || d.posMoveAborted.Load() || systemResetInProgress.Load() || (!clampComplete && !d.IsPosEnabled()) {
 		return fmt.Errorf("[PDO-PP] position move cancelled by stop/reset")
 	}
 	if preparation := d.ppPrepareError.Load(); preparation != nil {
@@ -224,7 +233,9 @@ func hasTargetReached(d *MasterDevice) error {
 	return err
 }
 
-func waitForPositionCompletion(d *MasterDevice) (int32, int64, error) {
+func waitForPositionCompletion(d *MasterDevice, generation ...uint64) (int32, int64, error) {
+	motionSeq := channels.EmergencySeq()
+	if len(generation) != 0 { motionSeq = generation[0] }
 	const handshakeTimeout = 2 * time.Second
 	started := time.Now()
 	handshakeDeadline := started.Add(handshakeTimeout)
@@ -234,6 +245,7 @@ func waitForPositionCompletion(d *MasterDevice) (int32, int64, error) {
 	var initialPosition int32
 	haveInitial := false
 	for {
+		if channels.MotionInterlocked() || motionSeq != channels.EmergencySeq() { return last.Position, 0, fmt.Errorf("position wait cancelled by emergency/reset") }
 		if time.Since(started) >= positionMoveTimeout {
 			if completion != nil {
 				return last.Position, 0, completion.failure(last, "move deadline exceeded")
@@ -344,6 +356,13 @@ func checkPositionEndpoint(d *MasterDevice, goal int32) error {
 // Publish the alarm before the caller wakes the executor; the executor checks
 // that cached alarm synchronously before executing any subsequent command.
 func failPositionMove(d *MasterDevice, err error) error {
+	// Emergency/reset already owns cancellation. A late old waiter must not
+	// re-latch a motion error after the operator has successfully reset it.
+	if channels.MotionInterlocked() || d.commandEmergencySeq.Load() != channels.EmergencySeq() {
+		notifyDriverStatus("motor_running", "false", d)
+		logger.Warn("[PDO-PP] cancelled move unwound: ", err)
+		return err
+	}
 	d.posMoveAborted.Store(true)
 	d.desiredTargetVelocity.Store(0)
 	d.EnableJogPDO(false)
@@ -397,6 +416,7 @@ func doRotateToAbsoluteGoal(masterDevice *MasterDevice, goal MotionTarget) error
 // Both relative auxiliary moves and fixed absolute indexing targets use the
 // same drive handshake and safety behavior.
 func runPositionGoal(masterDevice *MasterDevice, target MotionTarget, targetKind string) error {
+	motionSeq := channels.EmergencySeq()
 	goal := target.Position
 	if masterDevice.Device.ContinuousRotation && (target.Period <= 0 || target.Period != motionPeriod(masterDevice)) {
 		return fmt.Errorf("continuous motion target has an invalid period")
@@ -406,7 +426,7 @@ func runPositionGoal(masterDevice *MasterDevice, target MotionTarget, targetKind
 		return fmt.Errorf("PDO position mode not ready — SDO fallback removed")
 	}
 
-	if masterDevice.posMoveAborted.Load() || systemResetInProgress.Load() {
+	if channels.MotionInterlocked() || masterDevice.posMoveAborted.Load() || systemResetInProgress.Load() {
 		return fmt.Errorf("position move blocked until Reset")
 	}
 
@@ -445,10 +465,14 @@ func runPositionGoal(masterDevice *MasterDevice, target MotionTarget, targetKind
 		notifyDriverStatus("motor_running", "false", masterDevice)
 		return commandErr
 	}
-	masterDevice.EnablePosPDO(true)
+	if channels.MotionInterlocked() || motionSeq != channels.EmergencySeq() {
+		notifyDriverStatus("motor_running", "false", masterDevice)
+		return fmt.Errorf("motion cancelled during preparation")
+	}
+	masterDevice.EnablePosPDO(true, motionSeq)
 
 	moveStarted := time.Now()
-	settledPosition, settledResidual, settleErr := waitForPositionCompletion(masterDevice)
+	settledPosition, settledResidual, settleErr := waitForPositionCompletion(masterDevice, motionSeq)
 	if settleErr != nil {
 		return failPositionMove(masterDevice, settleErr)
 	}
@@ -472,6 +496,7 @@ func runPositionGoal(masterDevice *MasterDevice, target MotionTarget, targetKind
 	if _, clampErr := hasClamped(masterDevice, envSettings); clampErr != nil {
 		return failPositionMove(masterDevice, fmt.Errorf("clamp failed: %w", clampErr))
 	}
+	if motionSeq != channels.EmergencySeq() { return failPositionMove(masterDevice, fmt.Errorf("position move cancelled during clamping")) }
 	if err := positionFeedbackStateError(masterDevice, envSettings.ClampDeclamp != 0); err != nil {
 		return failPositionMove(masterDevice, err)
 	}
@@ -482,6 +507,7 @@ func runPositionGoal(masterDevice *MasterDevice, target MotionTarget, targetKind
 		return failPositionMove(masterDevice, err)
 	}
 
+	if motionSeq != channels.EmergencySeq() || channels.MotionInterlocked() { return failPositionMove(masterDevice, fmt.Errorf("position move cancelled before completion")) }
 	masterDevice.EnablePosPDO(false)
 	notifyDriverStatus("motor_running", "false", masterDevice)
 	logger.Info("[POST-REACH] phase=PP_DISABLED drive=", masterDevice.Name, " goal=", goal, " actual=", masterDevice.PDOPos.Load())

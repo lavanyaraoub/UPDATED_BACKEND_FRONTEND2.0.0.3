@@ -57,6 +57,11 @@ var RS232Enabled atomic.Bool
 
 // runMu ensures only one RunCodeFile goroutine is active at any time.
 var runMu sync.Mutex
+var runEmergencySeq atomic.Uint64
+
+func executionEmergencyCancelled() bool {
+	return channels.MotionInterlocked() || channels.EmergencySeq() != runEmergencySeq.Load()
+}
 
 var lastLineFile = "/mnt/app/jamun/settings/last_line.txt"
 
@@ -327,6 +332,7 @@ func replaySetupCommands(commands []dt.Command, startLine int) {
 		"] to restore drive context before line", startLine)
 
 	for i := 0; i < startLine && i < len(commands); i++ {
+		if err := stopOnMotionAlarm(&execContext, i); err != nil { execContext.Err = err; return }
 		cmd := commands[i]
 		commandToExec := yamlConfig.Execution.GetCommand(cmd.Cmd)
 
@@ -387,6 +393,8 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 		return channels.ErrProgramBusy
 	}
 	defer runMu.Unlock()
+	runEmergencySeq.Store(channels.CaptureProgramEmergencyScope())
+	if channels.MotionInterlocked() { return fmt.Errorf("program blocked by emergency/reset") }
 
 	execContext.StopExecution = false
 
@@ -466,12 +474,13 @@ func RunCodeFilePrepared(fileName string, prepare func() error) error {
 	// shortest-path are identical to what they would have been from line 0.
 	if startLine > 0 {
 		replaySetupCommands(commands, startLine)
+		if execContext.Err != nil { return execContext.Err }
 	}
 
 	logger.Trace("executing commands from", execContext.NextLineWhenStopped)
 	execErr := executeCommands(commands, execContext.NextLineWhenStopped)
 
-	if !execContext.StopExecution {
+	if execErr == nil && !execContext.StopExecution && !executionEmergencyCancelled() {
 		channels.NotifyMotorDriver(channels.PROGRAM_EXEC_COMPLETED, "", "A", 0)
 		ResetExecutingProgram()
 	}
@@ -511,6 +520,12 @@ func canExecuteGivenCommands(commands []dt.Command) error {
 func stopOnMotionAlarm(ctx *dt.ExecutionContext, commandIndex int) error {
 	if ctx.TrialModeActive {
 		return nil
+	}
+	if executionEmergencyCancelled() {
+		ctx.StopExecution = true
+		dt.ExecController.Abort()
+		ClearExecutionResumeState()
+		return fmt.Errorf("program cancelled by emergency/reset; start a new run")
 	}
 	alarm := motor.GetCurrentAlarm()
 	if alarm == "No Alarms" {
@@ -603,6 +618,7 @@ func executeCommands(commands []dt.Command, nextCommandIndex int) error {
 			// Set resume to THIS command before waiting so that a stop
 			// arriving during the wait saves the correct (current) line.
 			execContext.NextLineWhenStopped = nextCommandIndex
+			if err := stopOnMotionAlarm(&execContext, nextCommandIndex); err != nil { return err }
 			execContext.WaitExecuteNextCommand()
 
 			// If StopExecution is still false, the wait completed normally.
@@ -735,6 +751,9 @@ func executeInLineParamFunction(funcToExec h.Handler, cmd dt.Command, execContex
 }
 
 func ResumeExecution() error {
+	if !runMu.TryLock() { return channels.ErrProgramBusy }
+	defer runMu.Unlock()
+	if executionEmergencyCancelled() { return fmt.Errorf("cancelled program cannot resume; start a new run") }
 	if execContext.NextLineWhenStopped == 0 {
 		return nil
 	}
@@ -811,7 +830,7 @@ func waitForProgramFileUpdate(filePath string) {
 	deadline := time.Now().Add(timeout)
 
 	for time.Now().Before(deadline) {
-		if execContext.StopExecution {
+		if execContext.StopExecution || executionEmergencyCancelled() {
 			logger.Info("[RS232] Blocking wait aborted due to StopExecution")
 			return
 		}

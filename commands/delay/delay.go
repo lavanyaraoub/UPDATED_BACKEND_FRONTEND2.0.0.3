@@ -1,6 +1,7 @@
 package main
 
 import (
+	"EtherCAT/channels"
 	h "EtherCAT/commands"
 	dt "EtherCAT/datatypes"
 	"strconv"
@@ -32,9 +33,10 @@ func (d CommandHandler) Handle(cmd dt.Command, execContext *dt.ExecutionContext)
 		// clears StopExecution, so the immutable RunID generation is required
 		// to prevent this old handler from executing the next program line.
 		runID := execContext.RunID
+		emergencySeq := channels.ProgramEmergencyScope()
 		deadline := time.Now().Add(time.Duration(delay) * time.Second)
 		for time.Now().Before(deadline) {
-			cancelled := execContext.StopExecution ||
+			cancelled := channels.MotionInterlocked() || channels.EmergencySeq() != emergencySeq || execContext.StopExecution ||
 				(runID != 0 && dt.GetCancelGeneration() >= runID) ||
 				(runID != 0 && !dt.ExecController.IsCurrent(runID))
 			if cancelled {

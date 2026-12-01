@@ -11,6 +11,7 @@ import (
 	"time"
 
 	logger "EtherCAT/logger"
+	"EtherCAT/channels"
 )
 
 // ResetDriver clears a CiA-402 fault. PDO path delegates to PDOFaultReset;
@@ -64,7 +65,20 @@ func forceServoCycle(devices []*MasterDevice) {
 		// report success while the drive remains Ready To Switch On.
 		d.pdoShutdownActive.Store(false)
 
-		sw := uint16(d.PDOStatus.Load() & 0xFFFF)
+		sw, fresh := freshResetStatus(d, time.Time{})
+		if !fresh { continue } // final reset verification will report failure
+		if channels.EmergencyQuickStopRequired() { return }
+		if sw&0x006F == 0x0007 {
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if channels.EmergencyQuickStopRequired() { return }
+				if next, ok := freshResetStatus(d, time.Time{}); ok {
+					sw = next
+					if sw&0x006F == 0x0027 || sw&0x0008 != 0 { break }
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
 		if (sw & 0x006F) == 0x0027 {
 			continue
 		}
@@ -106,6 +120,12 @@ func forceServoCycle(devices []*MasterDevice) {
 //   SDO objects (0x4D01/0x4D00); Delta uses blocking CoE writes (P2-08/P2-71);
 //   Nidec uses its own YAML-driven sequence. Each must be called on the right device.
 func resetMultiTurn(availableDevices []*MasterDevice) error {
+	for _, d := range availableDevices {
+		if d != nil { d.trackingEpoch.Add(1) }
+	}
+	defer func() {
+		for _, d := range availableDevices { if d != nil { d.trackingEpoch.Add(1) } }
+	}()
 	for _, dev := range availableDevices {
 		if dev == nil || dev.Driver == nil {
 			continue
@@ -344,6 +364,49 @@ func triggerMultiTurnResetSDO(availableDevices []*MasterDevice) error {
 			time.Sleep(10 * time.Millisecond)
 		}
 		logger.Info("[SDO] triggerMultiTurnResetSDO complete for:", device.Name)
+	}
+	return nil
+}
+// freshResetStatus never promotes an old cached state to a recovery verdict.
+func freshResetStatus(d *MasterDevice, after time.Time) (uint16, bool) {
+	if d == nil { return 0, false }
+	s, ok := d.ReadPDOFeedback()
+	now := time.Now()
+	if !ok || !s.Valid || s.CapturedAt.IsZero() || now.Before(s.CapturedAt) ||
+		now.Sub(s.CapturedAt) > positionFeedbackMaxAge ||
+		(!after.IsZero() && !s.CapturedAt.After(after)) {
+		return 0, false
+	}
+	return s.Status, true
+}
+
+// Keep Quick Stop asserted until fresh encoder samples are quiet. This is a
+// software recovery gate, not a certified standstill monitor. It reuses the
+// existing position-stability window and never changes the drive stop ramp.
+func waitForEmergencyStandstill(devices []*MasterDevice, generation uint64) error {
+	for _, d := range devices {
+		if d == nil || !d.PdoReady { return fmt.Errorf("Reset failed: position feedback unavailable") }
+		var quiet positionStability
+		var lastSequence uint64
+		var lastInvalid time.Time
+		settled := false
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if channels.EmergencySeq() != generation { return fmt.Errorf("Reset cancelled by a new emergency") }
+			s, ok := d.ReadPDOFeedback()
+			if !ok || s.Sequence == lastSequence { time.Sleep(2 * time.Millisecond); continue }
+			lastSequence = s.Sequence
+			if !s.LastInvalidAt.Equal(lastInvalid) { quiet.reset(); lastInvalid = s.LastInvalidAt }
+			now := time.Now()
+			if !s.Valid || s.CapturedAt.IsZero() || now.Before(s.CapturedAt) || now.Sub(s.CapturedAt) > positionCompletionMaxGap {
+				quiet.reset()
+			} else if quiet.observe(s.Position, motionPeriod(d), s.CapturedAt, positionSettleTime, positionCompletionMaxGap) {
+				settled = true
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if !settled { return fmt.Errorf("Reset failed: %s did not provide fresh quiet position feedback", d.Name) }
 	}
 	return nil
 }

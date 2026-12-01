@@ -158,6 +158,7 @@ func listenDriverAction() {
 			notifyDriverStatus("shortest_path_enable", msg.Value, device)
 
 		case channels.EMERGENCY:
+			channels.TriggerEmergency()
 			device := getDeviceForAction(msg)
 			if device == nil {
 				continue

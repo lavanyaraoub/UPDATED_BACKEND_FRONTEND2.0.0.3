@@ -1,6 +1,5 @@
 package ethercatdevicedatatypes
 
-// Device struct holds the details of the connected device.
 type Device struct {
 	Name              string `yaml:"name"`
 	VendorID          int    `yaml:"vendor-id"`
@@ -15,23 +14,20 @@ type Device struct {
 	IOPollingInterval int     `yaml:"io-poll-interval"`
 	DriveType         string  `yaml:"drive-type"`
 
-	ContinuousRotation    bool `yaml:"continuous-rotation"`
-	MotorTurnsPerTableRev int  `yaml:"motor-turns-per-table-rev"`
+	// Runtime results only.
+	// YAML cannot set these fields.
+	ContinuousRotation   bool `yaml:"-"`
+	MotorTurnsPerTableRev int  `yaml:"-"`
 
-	// RPMConst and DriveXRatio are NOT read from device-configuration.yml.
-	// They are injected at runtime by auto-discovery from the drive YAML
-	// motion: section. Do not add yaml tags here — values set in YAML will
-	// be silently overwritten by the injection and cause confusion.
-	RPMConst    int // encoder counts per RPM — drive-specific, from drive YAML
-	DriveXRatio int // encoder counts per output shaft revolution — drive-specific, from drive YAML
+	// Loaded from the selected drive YAML's motion section.
+	RPMConst    int
+	DriveXRatio int
 }
 
-// Devices holds the array of device configured
 type Devices struct {
 	Device []Device `yaml:"devices"`
 }
 
-// DeviceConfig holds the Devices Array
 type DeviceConfig struct {
 	Devices Devices
 }

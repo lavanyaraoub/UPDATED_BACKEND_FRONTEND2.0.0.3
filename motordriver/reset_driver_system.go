@@ -59,7 +59,7 @@ func listenSystemReset() {
 }
 
 func performSysReset(checkMotorRunning bool) {
-	if checkMotorRunning {
+	if checkMotorRunning && !channels.EmergencyActive() {
 		for _, dev := range masterDevices {
 			stat := getCurrentDriverStatus(dev.Name)
 			if stat.isMotorRunning {
@@ -107,6 +107,11 @@ func resetSystemWorker() {
 // runSystemReset performs one reset. Its return value reports whether a false
 // worker-stop message was received while duplicate reset requests were drained.
 func runSystemReset() (stopRequested bool) {
+	resetToken := channels.BeginEmergencyReset()
+	resetSucceeded := false
+	defer func() {
+		if !resetSucceeded { channels.FinishEmergencyReset(resetToken, false) }
+	}()
 	logger.Info("resetting driver system....")
 
 	// Capture hardware limits before stopping listeners or cycling the servo.
@@ -161,6 +166,19 @@ func runSystemReset() (stopRequested bool) {
 
 	// A plain fault reset only touches drives with statusword bit 3 set. The
 	// servo cycle also recovers non-faulted drives stuck after jog/quick-stop.
+	recoveryStarted := time.Now()
+	if err := waitForEmergencyStandstill(masterDevices, resetToken >> 1); err != nil {
+		statusnotifier.Alarm(err.Error())
+		restartResetListeners()
+		statusnotifier.SocketMessage("reset_done", "reset failed")
+		return false
+	}
+	if !channels.AuthorizeEmergencyRecovery(resetToken) {
+		statusnotifier.Alarm("Reset cancelled by a new emergency")
+		restartResetListeners()
+		statusnotifier.SocketMessage("reset_done", "reset failed")
+		return false
+	}
 	forceServoCycle(masterDevices)
 	resetOK := PDOFaultReset(masterDevices)
 
@@ -196,7 +214,12 @@ drained:
 		if dev == nil {
 			continue
 		}
-		sw := uint16(dev.PDOStatus.Load() & 0xFFFF)
+		sw, fresh := freshResetStatus(dev, recoveryStarted)
+		if !fresh {
+			allOperational = false
+			postResetAlarm = fmt.Sprintf("Reset failed: no fresh valid PDO feedback for %s", dev.Name)
+			continue
+		}
 		logger.Info(fmt.Sprintf("[RESET] post-reset check: %s sw=0x%04X pds=0x%02X",
 			dev.Name, sw, sw&0x006F))
 		if sw&0x0008 != 0 {
@@ -240,6 +263,17 @@ drained:
 		}
 	}
 
+	if resetOK && allOperational {
+		resetSucceeded = channels.FinishEmergencyReset(resetToken, true)
+		if !resetSucceeded {
+			allOperational = false
+			postResetAlarm = "Reset cancelled by a new emergency; motion remains blocked"
+		} else {
+			for _, dev := range masterDevices {
+				if dev != nil { dev.trackingEpoch.Add(1) }
+			}
+		}
+	}
 	logger.Info("resetting driver completed....")
 	if !resetOK || !allOperational {
 		if allOperational {

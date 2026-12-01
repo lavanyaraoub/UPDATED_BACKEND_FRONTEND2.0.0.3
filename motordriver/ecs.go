@@ -138,6 +138,9 @@ func waitForECSZero(masterDevice *MasterDevice) (int, error) {
 // sendECSFinSignal sends the ECS finish signal to the controller after motion
 // completes. This toggles a digital output on the drive (object 0x60FE).
 func sendECSFinSignal(device *MasterDevice) error {
+	if channels.MotionInterlocked() {
+		return fmt.Errorf("FIN suppressed: motion cancelled by emergency/reset")
+	}
 	driverSettings := settings.GetDriverSettings(device.Name)
 	if driverSettings.FinishSignal == 0 {
 		return nil

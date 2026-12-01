@@ -52,6 +52,7 @@ func startZeroReference(device *MasterDevice) {
 // motion function.  It has been removed here; the drive is already correctly
 // configured at boot time.
 func moveToZero(device *MasterDevice) error {
+	if channels.MotionInterlocked() { return fmt.Errorf("zero reference blocked by emergency/reset") }
 	// Use the same motion lock as program positioning so Zero Ref and an A-axis
 	// command can never own the Profile Position PDO state concurrently.
 	motionMu.Lock()

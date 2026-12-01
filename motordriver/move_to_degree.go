@@ -80,14 +80,16 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// rapid successive commands), block here until the active move finishes.
 	motionMu.Lock()
 	defer motionMu.Unlock()
+	motionSeq := channels.EmergencySeq()
 
 	// A residual stop remains latched even if feedback later drifts back
 	// inside tolerance. Do not let the already-at-target fast path send FIN.
-	if device.posMoveAborted.Load() || systemResetInProgress.Load() {
+	if channels.MotionInterlocked() || device.posMoveAborted.Load() || systemResetInProgress.Load() {
 		doneDriverAction()
 		return fmt.Errorf("position move blocked until Reset")
 	}
 
+	device.commandEmergencySeq.Store(motionSeq)
 	driverStatus := getCurrentDriverStatus(device.Device.Name)
 	// FIX: Bypass the asynchronous Go channel cache.
 	// Read true position synchronously from the EtherCAT buffer to prevent skipped lines.
@@ -238,7 +240,14 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 				doneDriverAction()
 				return err
 			}
-			sendECSFinSignal(device)
+			if motionSeq != channels.EmergencySeq() || channels.MotionInterlocked() {
+				doneDriverAction()
+				return fmt.Errorf("motion cancelled before FIN")
+			}
+			if err := sendECSFinSignal(device); err != nil {
+				doneDriverAction()
+				return err
+			}
 
 			channels.WriteCommandExecInput("waiting_for_ecs", "")
 			if z := doECSCheckZero(device, destination); z == 0 || z == 2 {
@@ -318,7 +327,14 @@ func moveMotorToDegree(device *MasterDevice, degreeToRotate float64) error {
 	// ----------------------------------------------------------
 	// Send finish signal and stamp the deduplication tracker
 	// ----------------------------------------------------------
-	sendECSFinSignal(device)
+	if motionSeq != channels.EmergencySeq() || channels.MotionInterlocked() {
+		doneDriverAction()
+		return fmt.Errorf("motion cancelled before FIN")
+	}
+	if err := sendECSFinSignal(device); err != nil {
+		doneDriverAction()
+		return err
+	}
 
 	// Record this destination + time so the "already at target" fast path can
 	// detect a rapid duplicate command from the executor and suppress the

@@ -1,5 +1,7 @@
 package channels
 
+import "time"
+
 //CommandExecStatus communicate to the command handler about the
 //completion of execution via this struct. The command handler will wait for this
 //message via channel
@@ -18,7 +20,7 @@ var isSingleModeOpen bool
 
 func init() {
 	CommandExecStatusChannel = make(chan CommandExecStatus, 1)
-	SingleModeChannel = make(chan CommandExecStatus)
+	SingleModeChannel = make(chan CommandExecStatus, 1)
 }
 
 //OpenWaitChannel open the channel that commands are waiting. If the channel is open in WaitTillCmdComplete
@@ -29,11 +31,13 @@ func OpenWaitChannel() {
 	// 	CommandExecStatusChannel = nil
 	// }
 
+	select { case <-CommandExecStatusChannel: default: }
 	isChannelOpen = true
 }
 
 //OpenSingleModeChannel set as single block command exec mode
 func OpenSingleModeChannel() {
+	select { case <-SingleModeChannel: default: }
 	isSingleModeOpen = true
 }
 
@@ -49,8 +53,8 @@ func WaitTillCmdComplete() {
 	// 		break
 	// 	}
 	// }
-	<-CommandExecStatusChannel
-	isChannelOpen = false
+	defer func() { isChannelOpen = false }()
+	waitCompletionOrEmergency(CommandExecStatusChannel)
 }
 
 //WaitTillSingleModeComplete wait for the command from ui to proceed to next command
@@ -58,8 +62,8 @@ func WaitTillSingleModeComplete() {
 	if !isSingleModeOpen {
 		return
 	}
-	<-SingleModeChannel
-	isSingleModeOpen = false
+	defer func() { isSingleModeOpen = false }()
+	waitCompletionOrEmergency(SingleModeChannel)
 }
 
 //NotifyCmdComplete motor drivers can call this function to notify command handlers
@@ -67,7 +71,7 @@ func WaitTillSingleModeComplete() {
 func NotifyCmdComplete() {
 	if isChannelOpen {
 		msg := CommandExecStatus{Completed: true}
-		CommandExecStatusChannel <- msg
+		select { case CommandExecStatusChannel <- msg: default: }
 	}
 	isChannelOpen = false
 }
@@ -76,6 +80,19 @@ func NotifyCmdComplete() {
 func NotifySingleModeComplete() {
 	if isSingleModeOpen {
 		msg := CommandExecStatus{Completed: true}
-		SingleModeChannel <- msg
+		select { case SingleModeChannel <- msg: default: }
+	}
+}
+
+func waitCompletionOrEmergency(completed <-chan CommandExecStatus) {
+	seq := EmergencySeq()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if MotionInterlocked() || EmergencySeq() != seq { return }
+		select {
+		case <-completed: return
+		case <-ticker.C:
+		}
 	}
 }

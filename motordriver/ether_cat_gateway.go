@@ -8,7 +8,9 @@ package motordriver
 #include "ethercatinterface.h"
 */
 import "C"
+
 import (
+	"EtherCAT/channels"
 	ethercatDevice "EtherCAT/ethercatdevicedatatypes"
 	"EtherCAT/logger"
 	"EtherCAT/motordriver/statusnotifier"
@@ -21,131 +23,103 @@ import (
 	"unsafe"
 )
 
-// MasterDevice holds the EtherCAT master handle and all PDO-related state
-// for a single slave drive (Panasonic MINAS A6).
+// MasterDevice holds the EtherCAT master handle and PDO state for one drive.
 type MasterDevice struct {
 	Master *C.ec_master_t
 
-	// PDO infrastructure
 	Domain      *C.ec_domain_t
-	SlaveConfig *C.ec_slave_config_t // set by setupPDOPositionGeneric; used for drive-specific SDO request creation
+	SlaveConfig *C.ec_slave_config_t
 
 	FaultResetMu sync.Mutex
 	SDOExclusive atomic.Bool
 
-	// ── Phase 4: per-device PDO state ──────────────────────────────────────
-	//
-	// Previously these lived as package-level globals (lastPDOPos, lastPDOStatus,
-	// lastPDOErr, lastPDODI) — meaning only one drive could be tracked at a time.
-	// Moving them into MasterDevice lets the 1ms cyclic task maintain independent
-	// state for every slave on the bus.
-	//
-	// The global getter functions (GetLastPDOPosition etc.) are kept as wrappers
-	// that read from masterDevices[0] for backward compatibility with existing
-	// callers. Per-device access uses these fields directly.
-	PDOPos    atomic.Int32  // 0x6064 Position actual value  — written by cyclic task
-	PDOStatus atomic.Uint32 // 0x6041 Statusword             — written by cyclic task
-	// Motion decisions read this coherent cache rather than mixing atomics
-	// from different domain-process cycles. Legacy atomics remain for UI/HAL.
-	pdoFeedback       pdoFeedbackCache
-	PDOFollowingError atomic.Int32 // signed 0x60F4, for diagnostics
+	PDOPos    atomic.Int32
+	PDOStatus atomic.Uint32
 
-	// AposCorrection compensates a boot-time encoder sign flip detected by
-	// InitAposCorrection(). Per-device field replaces the old package-level
-	// aposCorrection global which was shared across all drives — wrong on
-	// multi-drive setups where the second drive's correction overwrote the first.
+	// Motion decisions use a coherent snapshot.
+	pdoFeedback pdoFeedbackCache
+
+	// Tracking state is owned by the cyclic task.
+	positionTracker positionTracker64
+	trackingEpoch   atomic.Uint64
+
+	// Generation captured by the motion caller.
+	commandEmergencySeq atomic.Uint64
+
+	PDOFollowingError atomic.Int32
+
 	AposCorrection atomic.Int32
-	PDOErr         atomic.Uint32 // 0x603F Error code             — written by cyclic task
-	PDODI          atomic.Uint32 // DI register (0x60FD or 0x4F25) — written by cyclic task
-	// PDOOpModeDisplay caches the drive's active op-mode (0x6061) read from TxPDO each cycle.
-	// Drives write their currently executing mode here. Reading this tells you whether
-	// the drive has actually switched to the mode you commanded (0x6060 RxPDO).
-	// Populated only when PdoOpModeDisplayReady=true (YAML has op_mode_display entry).
-	// Primary use: confirm Delta ASDA-A2-E is in PV mode (3) during jog, not CSP mode (8).
-	PDOOpModeDisplay atomic.Int32 // 0x6061 Op-mode display — written by cyclic task
-	PDODebugLog      atomic.Int64 // last debug log timestamp (moved from package-level)
+	PDOErr         atomic.Uint32
+	PDODI          atomic.Uint32
 
-	// Driver is the IMotorDriver implementation for this specific slave.
-	// Set by InitMaster() from the drive-type in device-configuration.yml.
-	// The cyclic task uses d.Driver.JogControlword() / FaultResetControlword()
-	// instead of GetMotorDriver() so each axis uses its own HAL implementation.
+	PDOOpModeDisplay atomic.Int32
+	PDODebugLog      atomic.Int64
+
 	Driver   IMotorDriver
 	DomainPD *C.uint8_t
 
-	// ---- TxPDO offsets (drive → master, read each cycle) ----
-	OffPos            C.uint // 0x6064 Position actual value   (S32)
-	OffStatus         C.uint // 0x6041 Statusword              (U16)
-	OffErrorCode      C.uint // 0x603F Error code              (U16)
-	OffDigitalInputs  C.uint // 0x4F25 Input signal register (vendor, replaces 0x60FD) (U32)
-	OffOpModeDisplay  C.uint // 0x6061 Op-mode display (S8, TxPDO) — read-back of active mode
-	OffFollowingError C.uint // 0x60F4 signed following error; zero is a valid offset
+	// TxPDO offsets: drive to master.
+	OffPos            C.uint
+	OffStatus         C.uint
+	OffErrorCode      C.uint
+	OffDigitalInputs  C.uint
+	OffOpModeDisplay  C.uint
+	OffFollowingError C.uint
 
-	// ---- RxPDO offsets (master → drive, written each cycle) ----
-	// All come from PDO 0x1601 (the only RxPDO in the ESI that has 0x60FF).
-	OffControlWord C.uint // 0x6040 Controlword             (U16)
-	OffOpMode      C.uint // 0x6060 Modes of operation      (S8)
-	OffTargetPos   C.uint // 0x607A Target position         (S32)
-	OffTargetVel   C.uint // 0x60FF Target velocity         (S32)
-	OffDigOutMask  C.uint // 0x60FE:01 Digital output mask  (U32) — physical output enable
-	OffDigOutVal   C.uint // 0x60FE:02 Digital output value (U32) — physical output bits
-	// --- vendor multiturn reset via async SDO requests ---
-	// Uses ec_sdo_request_t objects (registered in SetupPDOPosition).
-	// IgH services the mailbox inside ecrt_master_receive() — safe during Op.
-	// No PDO domain entries needed. No blocking. No deadlock.
-	MTSdoReady bool // true when create_mt_sdo_requests() succeeded
-	PdoMTReady bool // always false; multiturn reset is SDO-only
-	// pdoMTResetActive: when true, cyclic standby branch writes CW=0x0007
-	// (servo disabled) instead of 0x000F. The Panasonic A6 only executes the
-	// special function (0x4D00/0x4D01) when servo power is removed.
-	// Set/cleared by triggerMultiTurnResetAsync() in reset.go.
-	pdoMTResetActive    atomic.Bool
-	pdoFaultResetActive atomic.Bool
-	// pdoForcedServoCycleActive makes the PDO loop hold CW=0x0006 even when
-	// no fault bit is set. System reset uses it to recover a non-faulted drive
-	// that is no longer accepting motion commands.
+	// RxPDO offsets: master to drive.
+	// Output offsets retain the supplied layout's existing naming.
+	OffControlWord C.uint
+	OffOpMode      C.uint
+	OffTargetPos   C.uint
+	OffTargetVel   C.uint
+	OffDigOutMask  C.uint
+	OffDigOutVal   C.uint
+
+	MTSdoReady bool
+	PdoMTReady bool
+
+	pdoMTResetActive          atomic.Bool
+	pdoFaultResetActive       atomic.Bool
 	pdoForcedServoCycleActive atomic.Bool
-	// pdoShutdownActive: when true the standby branch writes CW=0x0006 (Shutdown)
-	// instead of CW=0x000F. Set by ShutdownMasters before StopPDOCyclic so the
-	// running 1ms ticker walks PDS Op Enabled→Ready To Switch On. Only after that
-	// is confirmed does StopPDOCyclic fire — preventing Err88.2.
-	pdoShutdownActive atomic.Bool
-	PdoVelSdoReady    bool           // true when Profile Velocity SDO request registered
-	PdoVelSdoReq      unsafe.Pointer // Pointer to the ec_sdo_request_t for 0x6081
+	pdoShutdownActive         atomic.Bool
 
-	// ---- PDO readiness flags ----
-	PdoReady               bool // TxPDO 0x6064 registered
-	PdoStatusReady         bool // TxPDO 0x6041 registered
-	PdoErrorReady          bool // TxPDO 0x603F registered
-	PdoDIReady             bool // TxPDO 0x4F25 registered (input signal register, vendor-specific)
-	PdoOpModeDisplayReady  bool // TxPDO 0x6061 registered — confirms actual active op-mode
-	PdoFollowingErrorReady bool // TxPDO 0x60F4 registered, including legacy padding name
-	PdoDigOutReady         bool // RxPDO 0x60FE:01/02 offsets resolved (physical digital outputs)
-	PdoRxReady             bool // ALL RxPDO entries registered (0x1600 fully mapped)
-	PdoJogReady            bool // RxPDO ready for jog (same as PdoRxReady)
-	PdoPosReady            bool // RxPDO ready for position (same as PdoRxReady)
+	PdoVelSdoReady bool
+	PdoVelSdoReq   unsafe.Pointer
 
-	// Motion enable flags — atomic.Bool (read by 1ms cyclic, written by motion goroutines).
-	pdoJogEnabled atomic.Bool // use EnableJogPDO()/IsJogEnabled()
-	pdoPosEnabled atomic.Bool // use EnablePosPDO()/IsPosEnabled()
+	// PDO readiness flags.
+	PdoReady               bool
+	PdoStatusReady         bool
+	PdoErrorReady          bool
+	PdoDIReady             bool
+	PdoOpModeDisplayReady  bool
+	PdoFollowingErrorReady bool
+	PdoDigOutReady         bool
+	PdoRxReady             bool
+	PdoJogReady            bool
+	PdoPosReady            bool
 
-	// ---- Desired RxPDO values (atomics so motion goroutines are race-free) ----
+	pdoJogEnabled atomic.Bool
+	pdoPosEnabled atomic.Bool
+
+	// Desired RxPDO values.
 	desiredTargetVelocity atomic.Int32
-	desiredControlWord    atomic.Uint32 // U16 stored in low bits
-	desiredDigOutMask     atomic.Uint32 // 0x60FE:01 Digital output enable mask (U32)
-	desiredDigOutVal      atomic.Uint32 // 0x60FE:02 Digital output values (U32)
-	// desiredMTFunc/desiredMTStart removed: multiturn reset uses async SDO requests,
-	// not per-cycle PDO writes. See triggerMultiTurnReset() in reset.go.
-	desiredOpMode         atomic.Int32 // S8 stored in low bits
-	continuousPeriod      int64        // immutable after startup validation; zero for ordinary axes
-	homingGeometry        string
-	ppRelativeCommand     atomic.Pointer[PPCommand]
-	ppPrepareError        atomic.Pointer[ppCommandError]
-	ppLatchRecord         atomic.Pointer[ppLatchRecord]
+	desiredControlWord    atomic.Uint32
+	desiredDigOutMask     atomic.Uint32
+	desiredDigOutVal      atomic.Uint32
+	desiredOpMode         atomic.Int32
+
+	continuousPeriod int64
+	homingGeometry   string
+
+	ppRelativeCommand atomic.Pointer[PPCommand]
+	ppPrepareError    atomic.Pointer[ppCommandError]
+	ppLatchRecord     atomic.Pointer[ppLatchRecord]
+
 	desiredTargetPosition atomic.Int32
 	currentTargetPosition atomic.Int32
-	ppSetpointPending     atomic.Bool // one-shot pulse for Profile Position new set-point (bit4)
-	// posMoveAborted latches emergency and position-failure stops. Motion
-	// waiters observe it without clearing it; Reset clears it explicitly.
+	ppSetpointPending     atomic.Bool
+
+	// Position failures stay latched until Reset.
 	posMoveAborted atomic.Bool
 
 	Position int
@@ -153,21 +127,14 @@ type MasterDevice struct {
 	Device   ethercatDevice.Device
 }
 
-// ReadPDOFeedback returns a bounded, coherent copy without locking the cyclic writer.
+// ReadPDOFeedback returns a coherent copy without locking the cyclic writer.
 func (d *MasterDevice) ReadPDOFeedback() (PDOFeedbackSnapshot, bool) {
 	return d.pdoFeedback.load()
 }
 
-// RequestMaster requests a master from the IgH kernel module.
-// Domain and slave configuration are created separately in SetupPDOPosition.
+// RequestMaster requests IgH master 0.
+// Device.ID identifies slave ring position, not the master index.
 func RequestMaster(device ethercatDevice.Device) (*C.ec_master_t, error) {
-	// FIX (Bug 1): Always pass master index 0 to ecrt_request_master.
-	// device.ID is the EtherCAT ring position of the first slave — not the
-	// IgH master index. On a standard Pi / x86 setup there is exactly one
-	// IgH master (index 0) regardless of how many drives are on the bus.
-	// Using device.ID here accidentally worked when position==0 but silently
-	// failed (returned nil master) for any deployment where the first slave
-	// is at position 1 or higher, or when two masters are in use.
 	master0 := C.ecrt_request_master(0)
 	if master0 == nil {
 		return nil, errors.New("unable to find EtherCAT master")
@@ -175,53 +142,122 @@ func RequestMaster(device ethercatDevice.Device) (*C.ec_master_t, error) {
 	return master0, nil
 }
 
-// SDODownload performs an ecrt_master_sdo_download write to the drive.
-// Retries up to 5 times on failure.
-func SDODownload(master *C.ec_master_t, position int, step ethercatDevice.Step) error {
+// SDODownload preserves the existing five-attempt write sequence for commands.
+// Startup read-before-write is owned by configureDriver.
+func SDODownload(
+	master *C.ec_master_t,
+	position int,
+	step ethercatDevice.Step,
+) error {
+	return downloadSDOWithReporting(master, position, step, true)
+}
+
+// reportFailure=false lets verified startup configuration decide the outcome
+// after readback. Runtime/controlword callers publish final failures normally.
+func downloadSDOWithReporting(
+	master *C.ec_master_t,
+	position int,
+	step ethercatDevice.Step,
+	reportFailure bool,
+) error {
 	valueToWrite, errValue := step.GetValue()
 	if errValue != nil {
 		return errValue
 	}
-	abortCode := 0
-	dataSize := getSize(step)
-	logger.Trace("SDODownload →", step.Name,
-		fmt.Sprintf("Addr:0x%04X Sub:0x%02X Val:%d Type:%s",
-			step.Address, step.SubIndex, valueToWrite, step.DataType))
 
-	var uploadErr error
-	for retry := 0; retry < 5; retry++ {
-		result := C.sdo_download(
+	var abortCode C.uint32_t
+	dataSize := getSize(step)
+
+	logger.Trace(
+		"SDODownload →",
+		step.Name,
+		fmt.Sprintf(
+			"Addr:0x%04X Sub:0x%02X Val:%d Type:%s",
+			step.Address,
+			step.SubIndex,
+			valueToWrite,
+			step.DataType,
+		),
+	)
+
+	var writeErr error
+
+	for attempt := 1; attempt <= 5; attempt++ {
+		abortCode = 0
+
+		result, callErr := C.sdo_download(
 			master,
 			C.uint16_t(position),
 			C.uint16_t(step.Address),
 			C.uint8_t(step.SubIndex),
 			(*C.uint8_t)(unsafe.Pointer(&valueToWrite)),
 			dataSize,
-			(*C.uint32_t)(unsafe.Pointer(&abortCode)),
+			&abortCode,
 		)
-		if result >= 0 {
-			uploadErr = nil
+
+		if result >= 0 && abortCode == 0 {
+			if attempt > 1 {
+				logger.Info(fmt.Sprintf(
+					"[SDO-WRITE RECOVERED] "+
+						"slave=%d index=0x%04X:%02X "+
+						"attempt=%d/5 value=%d",
+					position,
+					step.Address,
+					step.SubIndex,
+					attempt,
+					valueToWrite,
+				))
+			}
+
+			writeErr = nil
 			break
 		}
-		uploadErr = fmt.Errorf("SDODownload failed for step %q (retry %d)", step.Name, retry)
-		time.Sleep(2 * time.Millisecond)
-		logger.Info("SDODownload retry", step.Name, "attempt", retry+1)
+
+		// A C function may leave errno set on success.
+		// Inspect it only after a failed transaction.
+		writeErr = fmt.Errorf(
+			"SDO download step=%q slave=%d "+
+				"index=0x%04X:%02X value=%d type=%s "+
+				"attempt=%d/5 rc=%d call_errno=%v abort=0x%08X",
+			step.Name,
+			position,
+			step.Address,
+			step.SubIndex,
+			valueToWrite,
+			step.DataType,
+			attempt,
+			int(result),
+			callErr,
+			uint32(abortCode),
+		)
+
+		logger.Warn("[SDO-WRITE RETRY] ", writeErr)
+
+		if attempt < 5 {
+			time.Sleep(2 * time.Millisecond)
+		}
 	}
 
 	if step.Delay > 0 {
 		time.Sleep(time.Duration(step.Delay) * time.Microsecond)
 	}
-	if uploadErr != nil {
-		logger.Error(uploadErr)
-		statusnotifier.Alarm("Error sending command to driver, step " + step.Name)
+
+	if writeErr != nil && reportFailure {
+		logger.Error(writeErr)
+		statusnotifier.Alarm(
+			"Error sending command to driver, step " + step.Name,
+		)
 	}
-	return uploadErr
+
+	return writeErr
 }
 
-// runSDOOperation executes all steps of a named EtherCAT operation via SDO.
-// Reads use SDOUpload2, writes use SDODownload.
-// This replaces the repeated "for _, step := range operation.Steps" pattern.
-func runSDOOperation(master *C.ec_master_t, position int, operation ethercatDevice.Operation) {
+// runSDOOperation executes the existing named SDO sequence.
+func runSDOOperation(
+	master *C.ec_master_t,
+	position int,
+	operation ethercatDevice.Operation,
+) {
 	for _, step := range operation.Steps {
 		if step.Action == "read" {
 			SDOUpload2(master, position, step)
@@ -231,8 +267,7 @@ func runSDOOperation(master *C.ec_master_t, position int, operation ethercatDevi
 	}
 }
 
-// sdoUploadFailure preserves the OS errno separately from a drive's CoE abort.
-// EINTR is an interrupted host read; a nonzero CoE abort must never be hidden.
+// sdoUploadFailure preserves the OS error and the drive's CoE abort.
 type sdoUploadFailure struct {
 	DataType          string
 	Address, SubIndex int
@@ -241,105 +276,206 @@ type sdoUploadFailure struct {
 }
 
 func (e *sdoUploadFailure) Error() string {
-	return fmt.Sprintf("SDOUpload %s failed at 0x%04X:%02X: %s (abort=0x%08X)",
-		e.DataType, e.Address, e.SubIndex, e.Errno, e.AbortCode)
+	return fmt.Sprintf(
+		"SDOUpload %s failed at 0x%04X:%02X: %s (abort=0x%08X)",
+		e.DataType,
+		e.Address,
+		e.SubIndex,
+		e.Errno,
+		e.AbortCode,
+	)
 }
 
-func (e *sdoUploadFailure) Unwrap() error { return e.Errno }
+func (e *sdoUploadFailure) Unwrap() error {
+	return e.Errno
+}
 
-// retryStartupSDORead retries read-only EINTR failures before PDO activation.
-// Once the cyclic task is active, existing SDO ownership/timing is unchanged.
-// The attempt count is bounded; individual read timeouts remain EtherLab's.
-func retryStartupSDORead(position int, step ethercatDevice.Step, read func() (int32, error)) (int32, error) {
+// retryStartupSDORead retries only interrupted startup reads.
+// Drive aborts and active-PDO reads are not repeated.
+func retryStartupSDORead(
+	position int,
+	step ethercatDevice.Step,
+	read func() (int32, error),
+) (int32, error) {
 	const attempts = 5
 	const delay = 50 * time.Millisecond
+
 	for attempt := 1; attempt <= attempts; attempt++ {
 		value, err := read()
 		if err == nil {
 			return value, nil
 		}
+
 		var failure *sdoUploadFailure
 		if errors.As(err, &failure) && failure.AbortCode != 0 {
 			return 0, err
 		}
+
 		if IsPDOActive() || !errors.Is(err, syscall.EINTR) {
 			return 0, err
 		}
+
 		if attempt == attempts {
-			return 0, fmt.Errorf("%w; startup read exhausted %d attempts", err, attempts)
+			return 0, fmt.Errorf(
+				"%w; startup read exhausted %d attempts",
+				err,
+				attempts,
+			)
 		}
-		logger.Warn("[SDO-READ RETRY] slave=", position,
-			" index=", fmt.Sprintf("0x%04X:%02X", step.Address, step.SubIndex),
-			" type=", step.DataType, " attempt=", attempt, "/", attempts, " error=", err)
+
+		logger.Warn(
+			"[SDO-READ RETRY] slave=",
+			position,
+			" index=",
+			fmt.Sprintf("0x%04X:%02X", step.Address, step.SubIndex),
+			" type=",
+			step.DataType,
+			" attempt=",
+			attempt,
+			"/",
+			attempts,
+			" error=",
+			err,
+		)
+
 		time.Sleep(delay)
-		// Do not introduce another blocking read if ownership changed during
-		// the backoff. Startup itself activates PDO only after these reads finish.
+
 		if IsPDOActive() {
 			return 0, err
 		}
 	}
+
 	return 0, errors.New("startup SDO read exhausted")
 }
 
-// SDOUpload preserves typed data reads and retries only interrupted startup
-// reads. Successful reads, drive aborts and active-PDO reads are not repeated.
-func SDOUpload(master *C.ec_master_t, position int, step ethercatDevice.Step) (int32, error) {
+// SDOUpload performs typed reads and retries only interrupted startup reads.
+func SDOUpload(
+	master *C.ec_master_t,
+	position int,
+	step ethercatDevice.Step,
+) (int32, error) {
 	return retryStartupSDORead(position, step, func() (int32, error) {
 		return sdoUploadOnce(master, position, step)
 	})
 }
 
-// sdoUploadOnce performs exactly one read, without retrying or changing parameters.
-// Uses correctly sized buffers for each data type so multi-byte
-// reads are not silently truncated.
-func sdoUploadOnce(master *C.ec_master_t, position int, step ethercatDevice.Step) (int32, error) {
+// sdoUploadOnce performs exactly one typed read.
+func sdoUploadOnce(
+	master *C.ec_master_t,
+	position int,
+	step ethercatDevice.Step,
+) (int32, error) {
 	var abortCode C.uint32_t
 	var toReturn int32
 
 	switch step.DataType {
 	case "U32":
 		var v C.uint32_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.uint32Size(), &abortCode)
+		ret := C.sdo_upload(
+			master,
+			C.uint16_t(position),
+			C.uint16_t(step.Address),
+			C.uint8_t(step.SubIndex),
+			(*C.uint8_t)(unsafe.Pointer(&v)),
+			C.uint32Size(),
+			&abortCode,
+		)
 		if ret < 0 {
-			return 0, &sdoUploadFailure{DataType: "U32", Address: step.Address, SubIndex: step.SubIndex, Errno: syscall.Errno(-ret), AbortCode: uint32(abortCode)}
+			return 0, &sdoUploadFailure{
+				DataType: "U32",
+				Address:  step.Address,
+				SubIndex: step.SubIndex,
+				Errno:    syscall.Errno(-ret),
+				AbortCode: uint32(abortCode),
+			}
 		}
 		toReturn = int32(v)
+
 	case "U16":
 		var v C.uint16_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.uint16Size(), &abortCode)
+		ret := C.sdo_upload(
+			master,
+			C.uint16_t(position),
+			C.uint16_t(step.Address),
+			C.uint8_t(step.SubIndex),
+			(*C.uint8_t)(unsafe.Pointer(&v)),
+			C.uint16Size(),
+			&abortCode,
+		)
 		if ret < 0 {
-			return 0, &sdoUploadFailure{DataType: "U16", Address: step.Address, SubIndex: step.SubIndex, Errno: syscall.Errno(-ret), AbortCode: uint32(abortCode)}
+			return 0, &sdoUploadFailure{
+				DataType: "U16",
+				Address:  step.Address,
+				SubIndex: step.SubIndex,
+				Errno:    syscall.Errno(-ret),
+				AbortCode: uint32(abortCode),
+			}
 		}
 		toReturn = int32(v)
+
 	case "I32":
 		var v C.int32_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.int32Size(), &abortCode)
+		ret := C.sdo_upload(
+			master,
+			C.uint16_t(position),
+			C.uint16_t(step.Address),
+			C.uint8_t(step.SubIndex),
+			(*C.uint8_t)(unsafe.Pointer(&v)),
+			C.int32Size(),
+			&abortCode,
+		)
 		if ret < 0 {
-			return 0, &sdoUploadFailure{DataType: "I32", Address: step.Address, SubIndex: step.SubIndex, Errno: syscall.Errno(-ret), AbortCode: uint32(abortCode)}
+			return 0, &sdoUploadFailure{
+				DataType: "I32",
+				Address:  step.Address,
+				SubIndex: step.SubIndex,
+				Errno:    syscall.Errno(-ret),
+				AbortCode: uint32(abortCode),
+			}
 		}
 		toReturn = int32(v)
+
 	case "I16":
 		var v C.int16_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.int16Size(), &abortCode)
+		ret := C.sdo_upload(
+			master,
+			C.uint16_t(position),
+			C.uint16_t(step.Address),
+			C.uint8_t(step.SubIndex),
+			(*C.uint8_t)(unsafe.Pointer(&v)),
+			C.int16Size(),
+			&abortCode,
+		)
 		if ret < 0 {
-			return 0, &sdoUploadFailure{DataType: "I16", Address: step.Address, SubIndex: step.SubIndex, Errno: syscall.Errno(-ret), AbortCode: uint32(abortCode)}
+			return 0, &sdoUploadFailure{
+				DataType: "I16",
+				Address:  step.Address,
+				SubIndex: step.SubIndex,
+				Errno:    syscall.Errno(-ret),
+				AbortCode: uint32(abortCode),
+			}
 		}
 		toReturn = int32(v)
-	default: // U8 / I8 / UINT / fallback
+
+	default:
 		var v C.uint8_t
-		ret := C.sdo_upload(master, C.uint16_t(position), C.uint16_t(step.Address),
-			C.uint8_t(step.SubIndex), (*C.uint8_t)(unsafe.Pointer(&v)),
-			C.uint8Size(), &abortCode)
+		ret := C.sdo_upload(
+			master,
+			C.uint16_t(position),
+			C.uint16_t(step.Address),
+			C.uint8_t(step.SubIndex),
+			(*C.uint8_t)(unsafe.Pointer(&v)),
+			C.uint8Size(),
+			&abortCode,
+		)
 		if ret < 0 {
-			return 0, &sdoUploadFailure{DataType: "U8", Address: step.Address, SubIndex: step.SubIndex, Errno: syscall.Errno(-ret), AbortCode: uint32(abortCode)}
+			return 0, &sdoUploadFailure{
+				DataType: "U8",
+				Address:  step.Address,
+				SubIndex: step.SubIndex,
+				Errno:    syscall.Errno(-ret),
+				AbortCode: uint32(abortCode),
+			}
 		}
 		toReturn = int32(v)
 	}
@@ -347,33 +483,47 @@ func sdoUploadOnce(master *C.ec_master_t, position int, step ethercatDevice.Step
 	if step.Delay > 0 {
 		time.Sleep(time.Duration(step.Delay) * time.Microsecond)
 	}
+
 	return toReturn, nil
 }
 
-// DrivePosition reads a drive parameter using drivePosition (SDO upload wrapper).
-func DrivePosition(master *C.ec_master_t, position int, step ethercatDevice.Step) (int32, error) {
+// DrivePosition reads a parameter through the legacy drivePosition wrapper.
+func DrivePosition(
+	master *C.ec_master_t,
+	position int,
+	step ethercatDevice.Step,
+) (int32, error) {
 	valueToWrite, errValue := step.GetValue()
 	if errValue != nil {
 		return 0, errValue
 	}
-	pos := C.drivePosition(master,
+
+	pos := C.drivePosition(
+		master,
 		C.uint16_t(position),
 		C.uint16_t(step.Address),
 		C.uint8_t(step.SubIndex),
 		C.uint8_t(valueToWrite),
 	)
+
 	return int32(pos), nil
 }
 
-// SDOUpload2 is a convenience wrapper around SDOUpload returning int.
-func SDOUpload2(master *C.ec_master_t, position int, step ethercatDevice.Step) (int, error) {
+// SDOUpload2 preserves the existing convenience wrapper.
+func SDOUpload2(
+	master *C.ec_master_t,
+	position int,
+	step ethercatDevice.Step,
+) (int, error) {
 	v, err := SDOUpload(master, position, step)
 	if err != nil {
 		return 0, err
 	}
+
 	if step.Delay > 0 {
 		time.Sleep(time.Duration(step.Delay) * time.Microsecond)
 	}
+
 	return int(v), nil
 }
 
@@ -398,89 +548,130 @@ func getSize(step ethercatDevice.Step) C.size_t {
 	}
 }
 
-// ============================================================
-// PDO motion control helpers
-// ============================================================
+// IsJogEnabled returns the cyclic jog enable state.
+func (d *MasterDevice) IsJogEnabled() bool {
+	return d.pdoJogEnabled.Load()
+}
 
-// IsJogEnabled returns true when the PDO jog (velocity) mode is active.
-// Safe to call from any goroutine including the 1ms cyclic task.
-func (d *MasterDevice) IsJogEnabled() bool { return d.pdoJogEnabled.Load() }
+// IsPosEnabled returns the cyclic position enable state.
+func (d *MasterDevice) IsPosEnabled() bool {
+	return d.pdoPosEnabled.Load()
+}
 
-// IsPosEnabled returns true when the PDO position mode is active.
-// Safe to call from any goroutine including the 1ms cyclic task.
-func (d *MasterDevice) IsPosEnabled() bool { return d.pdoPosEnabled.Load() }
+// EnableJogPDO enables jog only for the current emergency generation.
+func (d *MasterDevice) EnableJogPDO(
+	enabled bool,
+	generation ...uint64,
+) {
+	if enabled {
+		seq := channels.EmergencySeq()
+		if len(generation) != 0 {
+			seq = generation[0]
+		}
 
-// EnableJogPDO activates or deactivates cyclic velocity (jog) output.
-// Atomically clears pos-enabled when activating jog (mutual exclusion).
-func (d *MasterDevice) EnableJogPDO(enabled bool) {
+		if channels.MotionInterlocked() || seq != channels.EmergencySeq() {
+			return
+		}
+
+		d.commandEmergencySeq.Store(seq)
+	}
+
 	d.pdoJogEnabled.Store(enabled)
+
 	if enabled {
 		d.pdoPosEnabled.Store(false)
 	}
 }
 
-// SetJogPDOSetpoints updates all three jog-related RxPDO values atomically.
-// The values are written to the drive in the next cyclic tick.
-func (d *MasterDevice) SetJogPDOSetpoints(controlWord uint16, opMode int8, targetVelocity int32) error {
-	if !d.PdoJogReady {
-		return fmt.Errorf("SetJogPDOSetpoints: PdoJogReady=false — RxPDO not configured")
+// SetJogPDOSetpoints prepares the existing jog output fields.
+func (d *MasterDevice) SetJogPDOSetpoints(
+	controlWord uint16,
+	opMode int8,
+	targetVelocity int32,
+) error {
+	if channels.MotionInterlocked() {
+		return fmt.Errorf("jog blocked by emergency/reset")
 	}
+
+	if !d.PdoJogReady {
+		return fmt.Errorf(
+			"SetJogPDOSetpoints: PdoJogReady=false — RxPDO not configured",
+		)
+	}
+
 	d.desiredControlWord.Store(uint32(controlWord))
 	d.desiredOpMode.Store(int32(opMode))
 	d.desiredTargetVelocity.Store(targetVelocity)
+
 	return nil
 }
 
-// SetTargetVelocityPDO updates only the target velocity; CW and mode are
-// managed by the cyclic state machine.
+// SetTargetVelocityPDO updates the velocity target.
 func (d *MasterDevice) SetTargetVelocityPDO(targetVelocity int32) error {
 	if !d.PdoJogReady {
-		return fmt.Errorf("SetTargetVelocityPDO: PdoJogReady=false — RxPDO not configured")
+		return fmt.Errorf(
+			"SetTargetVelocityPDO: PdoJogReady=false — RxPDO not configured",
+		)
 	}
+
 	d.desiredTargetVelocity.Store(targetVelocity)
 	return nil
 }
 
-// EnablePosPDO activates or deactivates cyclic position (PP) output.
-// Atomically clears jog-enabled when activating pos (mutual exclusion).
-// Arms the one-shot set-point pulse when enabling.
-func (d *MasterDevice) EnablePosPDO(enabled bool) {
+// EnablePosPDO enables position output only for the current generation.
+func (d *MasterDevice) EnablePosPDO(
+	enabled bool,
+	generation ...uint64,
+) {
+	if enabled {
+		seq := channels.EmergencySeq()
+		if len(generation) != 0 {
+			seq = generation[0]
+		}
+
+		if channels.MotionInterlocked() || seq != channels.EmergencySeq() {
+			return
+		}
+
+		d.commandEmergencySeq.Store(seq)
+	}
+
 	d.pdoPosEnabled.Store(enabled)
+
 	if !enabled {
 		d.ppRelativeCommand.Store(nil)
 	}
+
 	if enabled {
 		d.pdoJogEnabled.Store(false)
-		// arm one-shot set-point pulse for Profile Position mode (opmode 1)
 		d.ppSetpointPending.Store(true)
 	}
 }
 
-// SetTargetPositionPDO sets the goal position for the cyclic position ramp.
+// SetTargetPositionPDO prepares the existing PP position target.
 func (d *MasterDevice) SetTargetPositionPDO(targetPosition int32) error {
+	// Reset also uses this setter to prepare a position hold.
 	if !d.PdoPosReady {
 		return fmt.Errorf("SetTargetPositionPDO: PdoPosReady=false — RxPDO not configured")
 	}
+
 	d.ppPrepareError.Store(nil)
 	d.ppLatchRecord.Store(nil)
-	d.ppRelativeCommand.Store(nil) // absolute targets and holds must never inherit relative mode
+	d.ppRelativeCommand.Store(nil)
 	d.desiredTargetPosition.Store(targetPosition)
-	// ensure next cyclic tick triggers a new set-point pulse (PP mode)
 	d.ppSetpointPending.Store(true)
+
 	return nil
 }
 
-// ============================================================
-// Low-level SDO helpers for pre-activation use in setupDrivers.
-// These bypass the Step/YAML layer so callers don't need cgo imports.
-// ONLY valid before ecrt_master_activate() — after activation use PDO atomics.
-// ============================================================
-
-// sdoReadStatusword reads CiA-402 object 0x6041 (statusword) via SDO.
-// Pre-activation only — after activation call the per-device PDOStatus field.
-func sdoReadStatusword(master *C.ec_master_t, position int) (uint16, error) {
+// sdoReadStatusword is for pre-activation use only.
+func sdoReadStatusword(
+	master *C.ec_master_t,
+	position int,
+) (uint16, error) {
 	var v C.uint16_t
 	var abortCode C.uint32_t
+
 	ret := C.sdo_upload(
 		master,
 		C.uint16_t(position),
@@ -490,18 +681,27 @@ func sdoReadStatusword(master *C.ec_master_t, position int) (uint16, error) {
 		C.uint16Size(),
 		&abortCode,
 	)
+
 	if ret < 0 {
-		return 0, fmt.Errorf("sdoReadStatusword: sdo_upload failed ret=%d abort=0x%08X",
-			int(ret), uint32(abortCode))
+		return 0, fmt.Errorf(
+			"sdoReadStatusword: sdo_upload failed ret=%d abort=0x%08X",
+			int(ret),
+			uint32(abortCode),
+		)
 	}
+
 	return uint16(v), nil
 }
 
-// sdoWriteControlword writes CiA-402 object 0x6040 (controlword) via SDO.
-// Pre-activation only — after activation the PDO cyclic task owns 0x6040.
-func sdoWriteControlword(master *C.ec_master_t, position int, cw uint16) error {
+// sdoWriteControlword is for pre-activation use only.
+func sdoWriteControlword(
+	master *C.ec_master_t,
+	position int,
+	cw uint16,
+) error {
 	v := C.uint16_t(cw)
 	var abortCode C.uint32_t
+
 	ret := C.sdo_download(
 		master,
 		C.uint16_t(position),
@@ -511,9 +711,15 @@ func sdoWriteControlword(master *C.ec_master_t, position int, cw uint16) error {
 		C.uint16Size(),
 		&abortCode,
 	)
+
 	if ret < 0 {
-		return fmt.Errorf("sdoWriteControlword: sdo_download 0x%04X failed ret=%d abort=0x%08X",
-			cw, int(ret), uint32(abortCode))
+		return fmt.Errorf(
+			"sdoWriteControlword: sdo_download 0x%04X failed ret=%d abort=0x%08X",
+			cw,
+			int(ret),
+			uint32(abortCode),
+		)
 	}
+
 	return nil
 }

@@ -17,6 +17,7 @@ static void set_realtime_priority() {
 import "C"
 
 import (
+	"EtherCAT/channels"
 	logger "EtherCAT/logger"
 	"errors"
 	"fmt"
@@ -76,12 +77,20 @@ func cia402NextControlword(status uint16, opEnabled *bool, faultReset bool, driv
 		return 0x0007
 	case 0x0023: // Switched On → Enable Operation
 		return 0x000F
+	case 0x0007: // Quick Stop Active: recovery is allowed only by Reset's cyclic override.
+		return 0x000F
 	case 0x0027: // Operation Enabled → stay
 		*opEnabled = true
 		return 0x000F
 	default:
 		return 0x0006
 	}
+}
+
+// From Quick Stop Active, use Disable Voltage for an explicit shutdown.
+func shutdownControlword(status uint16) uint16 {
+	if status & 0x006F == 0x0007 { return 0x0000 }
+	return 0x0006
 }
 
 // ============================================================
@@ -459,6 +468,8 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 	// interfere with each other's set-point acknowledgement.
 	latchCounters := make([]int, len(devices))
 	relativeLatches := make([]ppRelativeLatch, len(devices))
+	trackingReportAt := make([]time.Time, len(devices))
+	for _, d := range devices { d.trackingEpoch.Add(1) }
 
 	go func() {
 		runtime.LockOSThread()    // 1. Lock Go scheduler to this OS thread
@@ -604,13 +615,23 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 						r := positionResidual(d, d.desiredTargetPosition.Load(), position)
 						outsideEndpoint = r > int64(positionPulseTolerance) || r < -int64(positionPulseTolerance)
 					}
+					capturedAt := time.Now()
+					trackingValid := feedbackValid && d.PdoReady && (!d.PdoStatusReady || status&0x0008 == 0) && !d.pdoMTResetActive.Load()
+					tracking := d.positionTracker.observe(position, capturedAt, trackingValid, motionPeriod(d), d.trackingEpoch.Load())
+					if feedbackValid && status&0x0008 != 0 { d.positionTracker.lost = true }
 					d.pdoFeedback.publish(PDOFeedbackSnapshot{
-						CapturedAt: time.Now(), Valid: feedbackValid,
+						LogicalPosition: tracking.LogicalPosition, WrapCrossings: tracking.WrapCrossings,
+						TrackingEpoch: tracking.TrackingEpoch, TrackingValid: tracking.TrackingValid,
+						CapturedAt: capturedAt, Valid: feedbackValid,
 						WorkingCounter: uint32(domainState.working_counter),
 						Position:       position, Status: status, ErrorCode: errorCode, Mode: mode,
 						FollowingError: followingError, FollowingErrorReady: d.PdoFollowingErrorReady,
 						EndpointViolation: outsideEndpoint,
 					})
+					if d.PdoReady && (trackingReportAt[idx].IsZero() || capturedAt.Sub(trackingReportAt[idx]) >= 10*time.Second) {
+						trackingReportAt[idx] = capturedAt
+						logPDODiagnostic(fmt.Sprintf("[POSITION-64] drive=%s raw=%d logical=%d continuityValid=%t epoch=%d seamCrossings=%d", d.Name, position, tracking.LogicalPosition, tracking.TrackingValid, tracking.TrackingEpoch, tracking.WrapCrossings))
+					}
 					if !feedbackValid {
 						status = uint16(d.PDOStatus.Load())
 					}
@@ -643,8 +664,25 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 						}
 					}
 
+					// Clear stale command state before the state machine can recover.
+					if channels.MotionInterlocked() || d.commandEmergencySeq.Load() != channels.EmergencySeq() {
+						d.EnableJogPDO(false)
+						d.EnablePosPDO(false)
+						d.ppSetpointPending.Store(false)
+						d.desiredTargetVelocity.Store(0)
+						latchCounters[idx] = 0
+						relativeLatches[idx].reset()
+					}
+
 					// ── Write RxPDO (master → drive) ──────────────────────
-					if opEnabled {
+					if channels.EmergencyQuickStopRequired() {
+						// Keep the active mode: do not switch PP to PV while stopping.
+						// Preserve a faulted drive; fault reset is only permitted in Reset.
+						stopCW := uint16(0x0002)
+						if status&0x0008 != 0 { stopCW = 0 }
+						C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(stopCW))
+						C.write_s32(d.DomainPD, d.OffTargetVel, C.int32_t(0))
+					} else if opEnabled {
 						switch {
 						case d.IsJogEnabled():
 							latchCounters[idx] = 0
@@ -762,7 +800,7 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 							}
 							// Stop/reset may have cancelled this command while its next
 							// PDO output was being calculated. Do not send a new rising edge.
-							if d.posMoveAborted.Load() || systemResetInProgress.Load() || !d.IsPosEnabled() {
+							if channels.MotionInterlocked() || d.commandEmergencySeq.Load() != channels.EmergencySeq() || d.posMoveAborted.Load() || systemResetInProgress.Load() || !d.IsPosEnabled() {
 								cwPos = 0x000F
 							}
 							C.write_s32(d.DomainPD, d.OffTargetPos, C.int32_t(goal))
@@ -774,7 +812,7 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 							relativeLatches[idx].reset()
 							// Standby / Shutdown / Multiturn reset
 							if d.pdoShutdownActive.Load() || d.pdoMTResetActive.Load() || d.pdoForcedServoCycleActive.Load() {
-								C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(0x0006))
+								C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(shutdownControlword(status)))
 							} else {
 								C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(0x000F))
 							}
@@ -813,7 +851,7 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 						// The StopPDOCyclic C tight-loop avoids this by always writing 0x0006
 						// directly. Here we must do the same for the Go-level 1ms ticker.
 						if d.pdoShutdownActive.Load() || d.pdoMTResetActive.Load() || d.pdoForcedServoCycleActive.Load() {
-							C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(0x0006))
+							C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(shutdownControlword(status)))
 						} else {
 							C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(cw))
 						}
@@ -850,6 +888,13 @@ func StartPDOCyclic(devices []*MasterDevice) error {
 							C.write_s32(d.DomainPD, d.OffTargetPos, C.int32_t(actual))
 							d.currentTargetPosition.Store(actual)
 						}
+					}
+
+					if channels.EmergencyQuickStopRequired() {
+						stopCW := uint16(0x0002)
+						if status&0x0008 != 0 { stopCW = 0 }
+						C.write_u16(d.DomainPD, d.OffControlWord, C.uint16_t(stopCW))
+						C.write_s32(d.DomainPD, d.OffTargetVel, C.int32_t(0))
 					}
 
 					// ── Digital outputs ───────────────────────────────────
