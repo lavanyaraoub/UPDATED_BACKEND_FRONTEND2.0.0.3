@@ -21,7 +21,9 @@ func ResetDriver(avilableDevices []*MasterDevice) error {
 		// Delegate to PDOFaultReset which handles the full fault-reset sequence
 		// via the running cyclic task (write 0x80, wait for bit3=0, re-enable).
 		logger.Info("[PDO] ResetDriver: delegating to PDOFaultReset")
-		PDOFaultReset(avilableDevices)
+		if !PDOFaultReset(avilableDevices) {
+			return fmt.Errorf("[PDO] fault reset did not clear all drive faults")
+		}
 		return nil
 	}
 
@@ -65,7 +67,7 @@ func forceServoCycle(devices []*MasterDevice) {
 		// report success while the drive remains Ready To Switch On.
 		d.pdoShutdownActive.Store(false)
 
-		sw, fresh := freshResetStatus(d, time.Time{})
+		sw, fresh := waitForFreshResetStatus(d, time.Time{}, 250*time.Millisecond, channels.EmergencySeq())
 		if !fresh { continue } // final reset verification will report failure
 		if channels.EmergencyQuickStopRequired() { return }
 		if sw&0x006F == 0x0007 {
@@ -79,7 +81,9 @@ func forceServoCycle(devices []*MasterDevice) {
 				time.Sleep(2 * time.Millisecond)
 			}
 		}
-		if (sw & 0x006F) == 0x0027 {
+		// Faulted drives belong to PDOFaultReset, not the non-faulted
+		// servo-cycle path. Keep the fault-reset controlword unobstructed.
+		if sw&0x0008 != 0 || (sw & 0x006F) == 0x0027 {
 			continue
 		}
 
@@ -89,7 +93,11 @@ func forceServoCycle(devices []*MasterDevice) {
 
 		disableDeadline := time.Now().Add(disableTimeout)
 		for time.Now().Before(disableDeadline) {
-			if uint16(d.PDOStatus.Load()&0x006F) == 0x0021 {
+			if channels.EmergencyQuickStopRequired() {
+				d.pdoForcedServoCycleActive.Store(false)
+				return
+			}
+			if next, ok := freshResetStatus(d, time.Time{}); ok && (next&0x006F == 0x0021 || next&0x0008 != 0) {
 				break
 			}
 			time.Sleep(2 * time.Millisecond)
@@ -98,14 +106,15 @@ func forceServoCycle(devices []*MasterDevice) {
 		d.pdoForcedServoCycleActive.Store(false)
 		enableDeadline := time.Now().Add(enableTimeout)
 		for time.Now().Before(enableDeadline) {
-			if uint16(d.PDOStatus.Load()&0x006F) == 0x0027 {
+			if channels.EmergencyQuickStopRequired() { return }
+			if next, ok := freshResetStatus(d, time.Time{}); ok && (next&0x006F == 0x0027 || next&0x0008 != 0) {
 				break
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
 
-		finalSW := uint16(d.PDOStatus.Load() & 0xFFFF)
-		if (finalSW & 0x006F) != 0x0027 {
+		finalSW, fresh := freshResetStatus(d, time.Time{})
+		if !fresh || (finalSW & 0x006F) != 0x0027 {
 			logger.Warn("[RESET] servo cycle did not reach Operation Enabled for", d.Name,
 				"sw=", fmt.Sprintf("0x%04X", finalSW))
 		}
@@ -380,33 +389,119 @@ func freshResetStatus(d *MasterDevice, after time.Time) (uint16, bool) {
 	return s.Status, true
 }
 
-// Keep Quick Stop asserted until fresh encoder samples are quiet. This is a
-// software recovery gate, not a certified standstill monitor. It reuses the
-// existing position-stability window and never changes the drive stop ramp.
+// waitForFreshResetStatus tolerates an incomplete latest snapshot by waiting
+// for a new valid one. It never treats cached invalid/stale feedback as success.
+func waitForFreshResetStatus(d *MasterDevice, after time.Time, timeout time.Duration, generation uint64) (uint16, bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if channels.EmergencySeq() != generation { return 0, false }
+		if sw, ok := freshResetStatus(d, after); ok { return sw, true }
+		if !time.Now().Before(deadline) { return 0, false }
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// resetStandstillObserver credits distinct, fresh, valid feedback only. Short
+// incomplete exchanges pause accumulated valid dwell. Time across them is not
+// credited. Long gaps, stale data and encoder movement restart verification.
+// This is a software recovery gate, not a certified standstill detector.
+type resetStandstillObserver struct {
+	anchor int32
+	minimum, maximum int64
+	haveAnchor, paused bool
+	lastSequence uint64
+	lastValidAt, lastInvalidAt time.Time
+	validDwell, maxGap time.Duration
+	invalidSamples uint64
+}
+
+func (q *resetStandstillObserver) resetQuiet() {
+	q.haveAnchor = false
+	q.minimum, q.maximum = 0, 0
+	q.validDwell = 0
+}
+
+func (q *resetStandstillObserver) observe(s PDOFeedbackSnapshot, now time.Time, period int64) bool {
+	if s.Sequence == 0 || s.Sequence == q.lastSequence { return false }
+	q.lastSequence = s.Sequence
+	if s.CapturedAt.IsZero() || now.Before(s.CapturedAt) || now.Sub(s.CapturedAt) > positionCompletionMaxGap {
+		q.resetQuiet()
+		q.lastValidAt = time.Time{}
+		q.paused = true
+		q.invalidSamples++
+		return false
+	}
+	if !s.LastInvalidAt.Equal(q.lastInvalidAt) {
+		q.lastInvalidAt = s.LastInvalidAt
+		q.paused = true
+	}
+	if !s.Valid {
+		q.paused = true
+		q.invalidSamples++
+		return false
+	}
+
+	elapsed := time.Duration(0)
+	if !q.lastValidAt.IsZero() {
+		elapsed = s.CapturedAt.Sub(q.lastValidAt)
+		if elapsed > q.maxGap { q.maxGap = elapsed }
+		if elapsed <= 0 || elapsed > positionCompletionMaxGap {
+			q.resetQuiet()
+			elapsed = 0
+		}
+	}
+	q.lastValidAt = s.CapturedAt
+
+	if !q.haveAnchor {
+		q.anchor = s.Position
+		q.haveAnchor = true
+	} else {
+		delta := int64(s.Position) - int64(q.anchor)
+		if period > 0 { delta = rotaryDifference(int64(s.Position), int64(q.anchor), period) }
+		if delta < q.minimum { q.minimum = delta }
+		if delta > q.maximum { q.maximum = delta }
+		if q.maximum-q.minimum > positionStabilityPulses {
+			q.resetQuiet()
+			q.anchor = s.Position
+			q.haveAnchor = true
+		} else if !q.paused {
+			q.validDwell += elapsed
+		}
+	}
+	q.paused = false
+	return q.validDwell >= positionSettleTime
+}
+
+// Keep Quick Stop asserted while the bounded standstill gate collects 500 ms
+// of valid quiet evidence. Short incomplete exchanges pause; they never add
+// time or erase previously verified dwell by themselves.
 func waitForEmergencyStandstill(devices []*MasterDevice, generation uint64) error {
 	for _, d := range devices {
 		if d == nil || !d.PdoReady { return fmt.Errorf("Reset failed: position feedback unavailable") }
-		var quiet positionStability
-		var lastSequence uint64
-		var lastInvalid time.Time
+		logger.Info("[RESET] phase=WAIT_STANDSTILL drive=", d.Name)
+		var quiet resetStandstillObserver
 		settled := false
+		var last PDOFeedbackSnapshot
 		deadline := time.Now().Add(4 * time.Second)
 		for time.Now().Before(deadline) {
 			if channels.EmergencySeq() != generation { return fmt.Errorf("Reset cancelled by a new emergency") }
-			s, ok := d.ReadPDOFeedback()
-			if !ok || s.Sequence == lastSequence { time.Sleep(2 * time.Millisecond); continue }
-			lastSequence = s.Sequence
-			if !s.LastInvalidAt.Equal(lastInvalid) { quiet.reset(); lastInvalid = s.LastInvalidAt }
-			now := time.Now()
-			if !s.Valid || s.CapturedAt.IsZero() || now.Before(s.CapturedAt) || now.Sub(s.CapturedAt) > positionCompletionMaxGap {
-				quiet.reset()
-			} else if quiet.observe(s.Position, motionPeriod(d), s.CapturedAt, positionSettleTime, positionCompletionMaxGap) {
-				settled = true
-				break
+			if s, ok := d.ReadPDOFeedback(); ok {
+				last = s
+				if quiet.observe(s, time.Now(), motionPeriod(d)) {
+					settled = true
+					break
+				}
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
-		if !settled { return fmt.Errorf("Reset failed: %s did not provide fresh quiet position feedback", d.Name) }
+		if !settled {
+			err := fmt.Errorf("Reset failed: %s did not provide verified quiet feedback; validQuietMs=%d invalidSamples=%d maxGapMs=%d sw=0x%04X sample=%d",
+				d.Name, quiet.validDwell.Milliseconds(), quiet.invalidSamples, quiet.maxGap.Milliseconds(), last.Status, last.Sequence)
+			logger.Warn("[RESET] phase=STANDSTILL_FAILED ", err)
+			return err
+		}
+		logger.Info("[RESET] phase=STANDSTILL_VERIFIED drive=", d.Name,
+			" validQuietMs=", quiet.validDwell.Milliseconds(), " invalidSamples=", quiet.invalidSamples)
 	}
 	return nil
 }

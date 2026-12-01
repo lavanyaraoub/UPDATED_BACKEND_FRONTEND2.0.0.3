@@ -28,20 +28,17 @@ RESET SEQUENCE — order is critical for IgH EtherCAT correctness:
     If IsPDOActive() == false →log error, re-start listeners, continue.
 
   PHASE 3 — Fault reset via PDO (cyclic MUST still be running)
-    g. PDOFaultResetdis able jog/pos modes, clear drive fault via CiA-402
-                       state machine. Cyclic is alive to process controlwords.
-    h. Sleep 500ms  allow state machine to settle to Operation Enabled.
+    g. Verify quiet encoder feedback while keeping Quick Stop asserted.
+    h. Authorize this reset generation, then recover via PDOFaultReset.
+    i. Require fresh feedback confirming fault clear and Operation Enabled.
 
   PHASE 4 Restart listeners
     i. pollDrivePosition / pollIOStat / initDriverActionListener /
        startDriverStatusListener
 
-  PDO IS MANDATORY THERE IS NO SDO FALLBACK AT RUNTIME:
-    IgH EtherCAT has no ecrt_master_deactivate(). After ecrt_master_activate()
-    the master owns the bus. SDO mailbox responses require ecrt_master_receive()
-    to be running in the cyclic task. Stopping the cyclic before SDO calls
-    causes those calls to block forever. If PDO failed to start during InitMaster,
-    the process must be restarted no safe SDO recovery path exists at runtime.
+  This application's runtime Reset keeps the PDO cyclic task alive. It must
+  not switch to the blocking SDO helpers used during commissioning. If the
+  cyclic task is unavailable, Reset fails and asks for an application restart.
 */
 
 var systemResetInProgress atomic.Bool
@@ -61,11 +58,20 @@ func listenSystemReset() {
 func performSysReset(checkMotorRunning bool) {
 	if checkMotorRunning && !channels.EmergencyActive() {
 		for _, dev := range masterDevices {
+			if dev == nil {
+				continue
+			}
+			// A fault can leave the UI's running flag latched. A fresh drive
+			// fault is allowed into Reset; the standstill gate below must still
+			// verify the encoder before recovery is authorized.
+			if sw, fresh := freshResetStatus(dev, time.Time{}); fresh && sw&0x0008 != 0 {
+				continue
+			}
 			stat := getCurrentDriverStatus(dev.Name)
 			if stat.isMotorRunning {
 				logger.Info("Unable to do system reset, motor", dev.Name, "is running")
 				statusnotifier.Alarm("Unable to do system reset, motor " + dev.Name + " is running")
-				statusnotifier.SocketMessage("reset_done", "reset completed")
+				statusnotifier.SocketMessage("reset_done", "reset failed")
 				return
 			}
 		}
@@ -166,7 +172,6 @@ func runSystemReset() (stopRequested bool) {
 
 	// A plain fault reset only touches drives with statusword bit 3 set. The
 	// servo cycle also recovers non-faulted drives stuck after jog/quick-stop.
-	recoveryStarted := time.Now()
 	if err := waitForEmergencyStandstill(masterDevices, resetToken >> 1); err != nil {
 		statusnotifier.Alarm(err.Error())
 		restartResetListeners()
@@ -180,7 +185,15 @@ func runSystemReset() (stopRequested bool) {
 		return false
 	}
 	forceServoCycle(masterDevices)
-	resetOK := PDOFaultReset(masterDevices)
+	resetOK := false
+	if channels.EmergencySeq() == resetToken>>1 && !channels.EmergencyQuickStopRequired() {
+		logger.Info("[RESET] phase=FAULT_RESET_REQUEST")
+		resetOK = PDOFaultReset(masterDevices)
+	} else {
+		logger.Warn("[RESET] phase=RECOVERY_CANCELLED new emergency received")
+	}
+	logger.Info("[RESET] phase=FAULT_RESET_RESULT cleared=", resetOK)
+	verificationStarted := time.Now()
 
 	// Direct channel writers can still queue duplicates; discard true requests.
 	// Preserve a false test/shutdown message rather than accidentally swallowing it.
@@ -214,7 +227,7 @@ drained:
 		if dev == nil {
 			continue
 		}
-		sw, fresh := freshResetStatus(dev, recoveryStarted)
+		sw, fresh := waitForFreshResetStatus(dev, verificationStarted, 250*time.Millisecond, resetToken >> 1)
 		if !fresh {
 			allOperational = false
 			postResetAlarm = fmt.Sprintf("Reset failed: no fresh valid PDO feedback for %s", dev.Name)
@@ -283,9 +296,15 @@ drained:
 		// hardware/fault alarm afterwards so it remains authoritative.
 		statusnotifier.SocketMessage("reset_done", "reset failed")
 		statusnotifier.Alarm(postResetAlarm)
+		logger.Warn("[RESET] phase=RESET_FAILED ", postResetAlarm)
 	} else {
+		// Alarm("No Alarms") clears the alarm text. Publish code zero as
+		// well so the numeric drive-error display/cache is cleared only
+		// after the hardware state has passed reset verification.
+		statusnotifier.DriverError(0)
 		statusnotifier.SocketMessage("reset_done", "reset completed")
 		statusnotifier.Alarm("No Alarms")
+		logger.Info("[RESET] phase=RESET_VERIFIED fault cleared; all drives operational")
 	}
 	return stopRequested
 }
