@@ -1,0 +1,44 @@
+devices:
+    - device:
+      name: A
+      vendor-id: 0             # Changed to 0
+      product-code: 0          # Changed to 0
+      #use rpm const=120000.006 for a6minas,10 for delta 
+      # rpm-const and drive-x-ratio removed — now auto-injected from drive YAML motion: section
+      alias: 0                 # Keep ring alias
+      id: 0                    # Keep ring position (0 = first drive on cable)
+      drive-type: "auto"       # ADD THIS: Tells the software to auto-discover
+      address-config-name: ""  # Leave blank, system will inject this
+      address-config-file: ""  # Leave blank, system will inject this
+      pot-not-threshold: 1.5
+      stop-when-hardware-potnot: true
+      io-poll-interval: 10000
+      # --- Clamp / declamp delays (per table, in milliseconds) ---
+      # clamp-delay-ms:   wait after the table stops, before the clamp is commanded
+      # declamp-delay-ms: wait after declamp is confirmed, before the table moves
+      # Small tables need less, large tables more. 0 = no delay. Max 10000.
+      # Only used when Clamp/Declamp is enabled in the settings (cl_dl = 1).
+      # Read at software start: restart after changing.
+      clamp-delay-ms: 650        # + 100 ms built-in settle = 750 ms (ROTARY sheet)
+      declamp-delay-ms: 500      # ROTARY sheet: 500 ms after unclamp confirmation
+      # While the table is clamped, the clamp feedback (CL) is watched. If it
+      # stays OFF longer than this, the alarm "Clamp feedback lost" is raised.
+      # Raise it if a noisy sensor gives false alarms. 0 = default 200 ms.
+      clamp-feedback-debounce-ms: 200
+      # Sheet D1009474R00: servo must keep holding >= 500 ms after the clamp is
+      # confirmed. The drive does this through Pr4.37 (set it to cldl_timing +
+      # 500 ms, e.g. 2500). The software only checks and warns. 0 = 500 ms.
+      clamp-hold-after-confirm-ms: 500
+      # --- Alarm output to the CNC (ALM_OUT) ---
+      # 0x60FE output bit wired to the CNC alarm input. When set, the software
+      # drives this output from: drive fault OR any alarm shown on the HMI.
+      # 0 = disabled (the drive keeps switching its own ALM output, as before).
+      # The drive's ALM output pin must first be reassigned in the drive
+      # parameters to a remote (EtherCAT-controlled) output with this bit,
+      # otherwise writing it has no effect. Do not use bit 16 (65536, FIN)
+      # or bit 1 (brake). Example: 0x20000 = bit 17.
+      alarm-output-mask: 0x1
+      # true  = output ON while healthy, OFF on alarm (same as the drive's own
+      #         ALM output, fail-safe; keep this unless the CNC wiring differs)
+      # false = output ON only during an alarm
+      alarm-output-on-when-healthy: false
