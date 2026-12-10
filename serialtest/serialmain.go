@@ -17,6 +17,7 @@ import (
 	"EtherCAT/helper"
 	"EtherCAT/logger"
 	motor "EtherCAT/motordriver"
+	"EtherCAT/motordriver/statusnotifier"
 	"EtherCAT/settings"
 )
 
@@ -178,10 +179,17 @@ func StartSerialListener() {
 		profile.Device, profile.Baud, profile.DataBits, profile.Parity, profile.StopBits,
 	))
 
+	go piCableWatch()
+
 	backoff := reopenBackoffMin
 	for {
 		opened, err := runSerialSession(profile)
 		portHealthy.Store(false)
+		if err != nil {
+			// The port could not be opened, or a live session failed: the
+			// USB-serial cable/adapter is no longer on the Raspberry Pi.
+			notePiCableLost(err)
+		}
 
 		if err == nil {
 			// Clean shutdown path (not currently reachable, but keeps the
@@ -224,6 +232,7 @@ func runSerialSession(profile RS232Profile) (bool, error) {
 	defer port.Close()
 
 	logger.Info("[RS232] Port opened:", profile.Device)
+	notePiCableBack()
 	logger.Info("[RS232] Listener stable — idle ReadTimeout/EOF is treated as normal CNC silence")
 	portHealthy.Store(true)
 
@@ -1025,4 +1034,81 @@ func updateFILESFromRS232(oneCmd string) error {
 	}
 
 	return writeFILESAtomic(lines)
+}
+
+// ------------------------------------------------------------
+// RS232 CABLE DISCONNECTED AT THE RASPBERRY PI
+//
+// When the USB-serial cable/adapter is pulled out of the Pi, /dev/ttyUSB0
+// disappears: the running session fails and re-opening fails until it is
+// plugged in again. That used to be logged only. Now, while RS232 mode is
+// ON, the alarm below is raised (HMI, ALM to the CNC, program start blocked).
+//
+// The alarm is latched: it stays until the operator presses Reset. If the
+// cable is still out after Reset, it is raised again within ~2 s. Once the
+// cable is back, Reset clears it and it does not come back.
+// ------------------------------------------------------------
+
+const (
+	rs232PiCableAlarm    = "RS232 cable disconnected from Raspberry Pi - connect it again and press Reset"
+	piCableRaiseInterval = 2 * time.Second
+	piCableWatchInterval = 500 * time.Millisecond
+)
+
+var (
+	piCableLost      atomic.Bool
+	piCableLastRaise atomic.Int64 // unix nanos
+
+	// seams for tests
+	piCableRS232On    = func() bool { return executors.RS232Enabled.Load() }
+	piCableAlarmShown = func() bool { return statusnotifier.GetCurrentAlarm() != "No Alarms" }
+	piCableRaise      = func() { statusnotifier.Alarm(rs232PiCableAlarm) }
+	piCableNow        = time.Now
+)
+
+// notePiCableLost marks the cable as disconnected and raises the alarm at
+// once on the first detection.
+func notePiCableLost(cause error) {
+	if !piCableLost.Swap(true) {
+		logger.Error("[RS232] Cable disconnected from Raspberry Pi:", cause)
+		raisePiCableAlarm(true)
+	}
+}
+
+// notePiCableBack marks the cable as connected again. The alarm is NOT
+// cleared here: it stays on the HMI until Reset.
+func notePiCableBack() {
+	if piCableLost.Swap(false) {
+		logger.Info("[RS232] Cable connected to Raspberry Pi again — alarm stays until Reset")
+	}
+}
+
+// raisePiCableAlarm raises the alarm while RS232 mode is ON (a machine not
+// using RS232 must not alarm for an unused port). force skips the rate limit.
+func raisePiCableAlarm(force bool) {
+	if !piCableRS232On() {
+		return
+	}
+	now := piCableNow().UnixNano()
+	if !force && now-piCableLastRaise.Load() < int64(piCableRaiseInterval) {
+		return
+	}
+	piCableLastRaise.Store(now)
+	piCableRaise()
+}
+
+// piCableTick re-raises the alarm after a Reset while the cable is still
+// out, or when RS232 mode is switched on while it is out.
+func piCableTick() {
+	if piCableLost.Load() && !piCableAlarmShown() {
+		raisePiCableAlarm(false)
+	}
+}
+
+func piCableWatch() {
+	t := time.NewTicker(piCableWatchInterval)
+	defer t.Stop()
+	for range t.C {
+		piCableTick()
+	}
 }

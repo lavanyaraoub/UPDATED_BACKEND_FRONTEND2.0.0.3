@@ -312,3 +312,24 @@ func StopSystem() {
 	// This is the only correct way to stop without triggering Err88.2.
 	ShutdownMasters()
 }
+
+// ResetNow handles a reset request immediately (HMI / CMM / hardware input).
+func ResetNow(checkMotorRunning bool) {
+	abortSequences("RESET")
+	if n := drainActionQueue(); n > 0 {
+		logger.Warn("[PRIORITY] RESET: discarded ", n, " pending command(s)")
+	}
+	// A discarded "jog released" must not leave the table jogging.
+	for _, d := range getMasterDevices() {
+		if d != nil && d.IsJogEnabled() {
+			_ = d.SetTargetVelocityPDO(0)
+			logger.Warn("[PRIORITY] RESET: jog speed set to 0 for drive ", d.Name)
+		}
+	}
+	go func() {
+		// Give the action listener a moment to leave the aborted wait, so the
+		// reset's own listener shutdown is not queued behind it.
+		waitActionIdle(1 * time.Second)
+		performSysReset(checkMotorRunning)
+	}()
+}

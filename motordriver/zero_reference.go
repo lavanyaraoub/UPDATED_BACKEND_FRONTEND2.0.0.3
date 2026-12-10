@@ -26,15 +26,34 @@ func IsZeroReferenceActive() bool {
 	return zeroReferenceActive.Load()
 }
 
+// zeroRefDone tells the HMI that the ZERO REF request is finished. The HMI
+// keeps the button (and jog) locked from the press until it receives
+// gotozero_done or reset_done, so EVERY request must end with this event —
+// success, failure or rejected-as-busy — otherwise the screen stays locked
+// until Reset.
+var zeroRefDone = func(msg string) {
+	notifier.SocketMessage("gotozero_done", msg)
+}
+
 func startZeroReference(device *MasterDevice) {
 	if !zeroReferenceActive.CompareAndSwap(false, true) {
-		logger.Warn("[PDO-ZERO] zero reference is already active")
+		logger.Warn("[PDO-ZERO] zero reference is already active — request ignored")
+		zeroRefDone("zero reference already running")
 		return
 	}
-	defer zeroReferenceActive.Store(false)
+	// Order matters: clear the busy flag first, then notify the HMI, so a
+	// press that follows gotozero_done is never rejected as busy.
+	var result = "goto zero completed"
+	defer func() {
+		zeroReferenceActive.Store(false)
+		zeroRefDone(result)
+	}()
+	// moveToZero returns only after the FIN pulse has finished, so the HMI
+	// is released only when the whole sequence is over.
 	if err := moveToZero(device); err != nil {
 		logger.Error("[PDO-ZERO] failed:", err)
 		notifier.Alarm(err.Error())
+		result = "goto zero failed"
 	}
 }
 
@@ -148,7 +167,6 @@ func moveToZero(device *MasterDevice) error {
 		}
 
 		channels.DestinationReached()
-		notifier.SocketMessage("gotozero_done", "goto zero completed")
 		sendECSFinSignal(device)
 		return nil
 	}
@@ -197,7 +215,6 @@ func moveToZero(device *MasterDevice) error {
 		}
 
 		channels.DestinationReached()
-		notifier.SocketMessage("gotozero_done", "goto zero completed")
 		sendECSFinSignal(device)
 		return nil
 	}
@@ -223,7 +240,6 @@ func moveToZero(device *MasterDevice) error {
 	commitMovementDirection(device, directionPlan)
 
 	channels.DestinationReached()
-	notifier.SocketMessage("gotozero_done", "goto zero completed")
 	sendECSFinSignal(device)
 	return nil
 }

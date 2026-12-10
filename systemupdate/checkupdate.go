@@ -314,19 +314,50 @@ func validateStagedUpdate(stage string) error {
 			return fmt.Errorf("cannot inspect protected path %s: %w", name, err)
 		}
 	}
-	for _, name := range []string{"jamun","libethercatinterface.so","ethercatinterface.h","version.txt"} {
-		i, err := os.Stat(filepath.Join(stage,name)); if err != nil || i.IsDir() || i.Size()==0 { return fmt.Errorf("required staged file invalid: %s",name) }
+	// An OTA package carries only the files to be changed, so no file is
+	// required. Whatever IS in the package must be sound.
+	for _, name := range []string{"jamun", "libethercatinterface.so", "ethercatinterface.h", "version.txt"} {
+		i, err := os.Stat(filepath.Join(stage, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || i.IsDir() || i.Size() == 0 {
+			return fmt.Errorf("staged file invalid: %s", name)
+		}
 	}
-	for _, name := range []string{"commands","configs","scripts","www_v2"} {
-		i, err := os.Stat(filepath.Join(stage,name)); if err != nil || !i.IsDir() { return fmt.Errorf("required staged directory invalid: %s",name) }
+	for _, name := range []string{"commands", "configs", "scripts", "www_v2"} {
+		i, err := os.Stat(filepath.Join(stage, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !i.IsDir() {
+			return fmt.Errorf("staged directory invalid: %s", name)
+		}
 	}
 	plugins, err := filepath.Glob(filepath.Join(stage, "commands", "*.so"))
-	if err != nil || len(plugins) == 0 { return fmt.Errorf("no command plugins found") }
+	if err != nil {
+		return fmt.Errorf("cannot list command plugins: %w", err)
+	}
 	for _, plugin := range plugins {
 		i, err := os.Stat(plugin)
 		if err != nil || !i.Mode().IsRegular() || i.Size() < 1024 {
 			return fmt.Errorf("invalid or truncated command plugin: %s", filepath.Base(plugin))
 		}
+	}
+	files := 0
+	if err := filepath.Walk(stage, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			files++
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("cannot inspect staged package: %w", err)
+	}
+	if files == 0 {
+		return fmt.Errorf("OTA package contains no files")
 	}
 	return nil
 }

@@ -98,6 +98,9 @@ type MasterDevice struct {
 	// Process-data validity (see pdo_input_validity.go). pdoInputsValid is
 	// false while the last EtherCAT exchange for this device was incomplete.
 	pdoInputsValid     atomic.Bool
+	// seqToken: sequenceAbortGen at the start of the current clamp/declamp
+	// sequence (see priority_actions.go).
+	seqToken atomic.Uint64
 	pdoWKCSeenComplete atomic.Bool
 	pdoWKCLastState    atomic.Int32
 	pdoWKCLastLogNanos atomic.Int64

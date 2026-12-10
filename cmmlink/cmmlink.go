@@ -176,7 +176,7 @@ func handle(nc net.Conn) {
 			}
 			jogging.Store(false)
 			channels.TriggerEmergency()
-			channels.NotifyMotorDriver("EMERGENCY", "", driveName, 0)
+			motor.EmergencyNow(driveName) // priority: not queued behind other commands
 			c.send("ACK")
 
 		case "RESET":
@@ -184,7 +184,7 @@ func handle(nc net.Conn) {
 				c.send("ERR E03 BUSY")
 				continue
 			}
-			channels.NotifyMotorDriver("RESET", "", driveName, 0)
+			motor.ResetNow(true) // priority: discards queued commands, aborts waits
 			c.send("ACK")
 
 		case "POS?":

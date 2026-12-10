@@ -290,7 +290,9 @@ func socketEventsCreator(server *gosocketio.Server) {
 
 	server.On("reset", func(c *gosocketio.Channel, msg channels.SocketMessage) {
 		logger.Debug("Reset initiated")
-		channels.NotifyMotorDriver("RESET", "", msg.DriveName, 0)
+		// Reset has priority: it does not wait behind queued jog/clamp
+		// commands, discards them and aborts a running clamp/declamp wait.
+		motor.ResetNow(true)
 		// Do NOT send "No Alarms" here unconditionally.
 		// The reset worker (reset_driver_system.go) will send the correct
 		// alarm state after the reset completes — "No Alarms" on success,
@@ -326,7 +328,8 @@ func socketEventsCreator(server *gosocketio.Server) {
 		// Latch FIRST, synchronously: no motion may start from this instant,
 		// regardless of how the asynchronous stop messages are ordered.
 		channels.TriggerEmergency()
-		channels.NotifyMotorDriver("EMERGENCY", "", msg.DriveName, 0)
+		// Emergency has priority: handled at once, not behind queued commands.
+		motor.EmergencyNow(msg.DriveName)
 	})
 
 	server.On("set_program_mode", func(c *gosocketio.Channel, msg channels.SocketMessage) {

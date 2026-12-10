@@ -62,6 +62,7 @@ func verifyStartupClamp(devices []*MasterDevice) {
 			continue
 		}
 		go func(d *MasterDevice) {
+			beginSequence(d)
 			// The first complete EtherCAT exchange can take a few seconds
 			// (DC sync); before it the statusword reads 0.
 			deadline := time.Now().Add(10 * time.Second)

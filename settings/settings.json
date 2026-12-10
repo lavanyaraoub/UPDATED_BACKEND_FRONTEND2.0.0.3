@@ -93,10 +93,10 @@
 				"feed_rate": 20
 			}
 		],
-		"cl_dl": 1,
-		"cldl_timing": "2000",
+		"cl_dl": 0,
+		"cldl_timing": "3000",
 		"ecs": 0,
-		"encoder_zero_apos": 26223,
+		"encoder_zero_apos": 3171,
 		"fin_signal": 1,
 		"g54": "3.14",
 		"g55": 0,
@@ -107,7 +107,7 @@
 		"gear_ratio": "1:90",
 		"home_dir": 1,
 		"homing_abs_frame": "pr0.15=4;pr6.88=299;modulo=10800000",
-		"homing_apos": 26223,
+		"homing_apos": 3171,
 		"homing_done": true,
 		"homing_drive_x_ratio": 30000,
 		"homing_offset": "0",
@@ -154,7 +154,7 @@
 			0
 		],
 		"pot": "0",
-		"timing": "1000",
+		"timing": "500",
 		"work_offset": 0
 	}
 }

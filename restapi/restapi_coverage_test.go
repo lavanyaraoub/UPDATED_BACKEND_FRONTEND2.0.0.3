@@ -15,6 +15,7 @@ package restapi
 // possible; elsewhere we test the error branch directly.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -257,5 +258,59 @@ func TestParseSupport_MalformedJSON_ReturnsError(t *testing.T) {
 	_, err := parseSupport()
 	if err == nil {
 		t.Error("parseSupport with malformed JSON: expected error, got nil")
+	}
+}
+
+// ─── SAVE feedback / home calibration protection ─────────────────────────
+
+func TestDescribeSettingsChanges_Backlash(t *testing.T) {
+	before := []byte(`{"A":{"back_lash":"0.004","timing":"1000","ecs":1,"homing_apos":7821}}`)
+	after := []byte(`{"A":{"back_lash":"0.005","timing":1000,"ecs":1,"homing_apos":26223}}`)
+	got := describeSettingsChanges(before, after)
+	if len(got) != 1 || got[0] != "Backlash changed from 0.004 to 0.005" {
+		t.Fatalf("got %q", got)
+	}
+	if msg := settingsSavedMessage(got); msg != "Settings saved:\nBacklash changed from 0.004 to 0.005" {
+		t.Fatalf("message %q", msg)
+	}
+}
+
+func TestDescribeSettingsChanges_NoChangeAndLists(t *testing.T) {
+	before := []byte(`{"A":{"jog_feed":"3","pitch_error":["0","0.002"],"binary_pos_feed":[{"binary":"0001","pos":"40.000","feed_rate":"8"}]}}`)
+	same := []byte(`{"A":{"jog_feed":3,"pitch_error":["0","0.002"],"binary_pos_feed":[{"binary":"0001","pos":"40","feed_rate":8}]}}`)
+	if got := describeSettingsChanges(before, same); len(got) != 0 {
+		t.Fatalf("expected no changes, got %q", got)
+	}
+	if msg := settingsSavedMessage(nil); msg != "Settings saved - no values were changed" {
+		t.Fatalf("message %q", msg)
+	}
+	after := []byte(`{"A":{"jog_feed":"3","pitch_error":["0","0.003"],"binary_pos_feed":[{"binary":"0001","pos":"41","feed_rate":"8"}]}}`)
+	got := describeSettingsChanges(before, after)
+	want := []string{
+		"Binary position 0001 position changed from 40.000 to 41",
+		"Pitch error point 2 changed from 0.002 to 0.003",
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestKeepBackendOwnedSettings_StaleHMICopyIgnored(t *testing.T) {
+	disk := []byte(`{"A":{"back_lash":"0.004","homing_apos":7821,"homing_abs_frame":"pr0.15=4;pr6.88=119;modulo=7200000","homing_valid":true}}`)
+	// HMI loaded the settings before the Multiturn Reset and posts them back.
+	stale := []byte(`{"A":{"back_lash":"0.005","homing_apos":26223,"homing_abs_frame":"old","homing_valid":true,"homing_done":true}}`)
+	var out map[string]map[string]interface{}
+	if err := json.Unmarshal(keepBackendOwnedSettings(stale, disk), &out); err != nil {
+		t.Fatal(err)
+	}
+	a := out["A"]
+	if a["homing_apos"].(float64) != 7821 || a["homing_abs_frame"] != "pr0.15=4;pr6.88=119;modulo=7200000" {
+		t.Fatalf("calibration not kept from disk: %v", a)
+	}
+	if _, ok := a["homing_done"]; ok {
+		t.Fatal("key absent on disk must not be added from the HMI copy")
+	}
+	if a["back_lash"] != "0.005" {
+		t.Fatal("operator change lost")
 	}
 }

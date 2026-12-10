@@ -6,6 +6,7 @@ import (
 	settings "EtherCAT/settings"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,6 +20,10 @@ func waitForServoOff(dev *MasterDevice, timeout time.Duration) bool {
 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if seqAborted(dev) {
+			logger.Warn("[BRAKE-SEQ] phase=SERVO_OFF_WAIT_ABORTED drive=", dev.Name, " reason=emergency/reset")
+			return false
+		}
 		sw := uint16(dev.PDOStatus.Load() & 0xFFFF)
 		state := sw & 0x006F
 		if state == 0x0021 || state == 0x0040 {
@@ -45,6 +50,10 @@ func waitForServoOn(dev *MasterDevice, timeout time.Duration) bool {
 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if seqAborted(dev) {
+			logger.Warn("[BRAKE-SEQ] phase=SERVO_ON_WAIT_ABORTED drive=", dev.Name, " reason=emergency/reset")
+			return false
+		}
 		sw := uint16(dev.PDOStatus.Load() & 0xFFFF)
 		if sw&0x006F == 0x0027 {
 			logger.Info("[BRAKE-SEQ] phase=SERVO_ON_CONFIRMED drive=", dev.Name,
@@ -92,6 +101,7 @@ func hasDeclamped(masterDevice *MasterDevice, envSettings settings.DriverSetting
 
 	// CL is expected to go OFF from here on: stop watching it.
 	disarmClampMonitor(masterDevice, "declamp")
+	beginSequence(masterDevice)
 
 	if envSettings.ClampDeclamp == 0 {
 		logger.Info("[BRAKE-SEQ] phase=DECLAMP_BYPASS drive=", masterDevice.Name)
@@ -151,6 +161,7 @@ func hasClamped(masterDevice *MasterDevice, envSettings settings.DriverSettings)
 
 	// Watch CL again only once this clamp has been confirmed below.
 	disarmClampMonitor(masterDevice, "clamp sequence start")
+	beginSequence(masterDevice)
 
 	if envSettings.ClampDeclamp == 0 {
 		logger.Info("[BRAKE-SEQ] phase=CLAMP_BYPASS drive=", masterDevice.Name)
@@ -234,6 +245,7 @@ func applyClampIfSettingsChanged() {
 			logger.Warn("[BRAKE-SEQ] settings change deferred; motor running drive=", dev.Name)
 			continue
 		}
+		beginSequence(dev)
 
 		if devSetting.ClampDeclamp == 1 {
 			logger.Info("[BRAKE-SEQ] settings cl_dl=1; applying clamp drive=", dev.Name)
@@ -290,9 +302,15 @@ func clampDwell(dev *MasterDevice, phase string, ms int, abortOnEmergency bool) 
 	logger.Info("[BRAKE-SEQ] phase=", phase, " drive=", dev.Name, " delay=", d.Milliseconds(), "ms")
 	deadline := time.Now().Add(d)
 	for {
-		if abortOnEmergency && channels.EmergencyActive() {
-			logger.Warn("[BRAKE-SEQ] phase=", phase, "_ABORTED drive=", dev.Name, " reason=emergency")
+		if abortOnEmergency && (channels.EmergencyActive() || seqAborted(dev)) {
+			logger.Warn("[BRAKE-SEQ] phase=", phase, "_ABORTED drive=", dev.Name, " reason=emergency/reset")
 			return false
+		}
+		if !abortOnEmergency && seqAborted(dev) {
+			// Clamp delay: clamping is the safe direction, so skip the rest
+			// of the delay and clamp now.
+			logger.Warn("[BRAKE-SEQ] phase=", phase, "_SKIPPED drive=", dev.Name, " reason=emergency/reset")
+			return true
 		}
 		left := time.Until(deadline)
 		if left <= 0 {
@@ -303,4 +321,56 @@ func clampDwell(dev *MasterDevice, phase string, ms int, abortOnEmergency bool) 
 		}
 		time.Sleep(left)
 	}
+}
+
+// Emergency and Reset take priority over everything else.
+//
+// Normal operator commands (jog press/release, step, zero ref, moves) go
+// through channels.DriverActionChannel and are processed one at a time, so a
+// command is never lost while a clamp/declamp sequence is still running.
+// But each of those can block for seconds (DCL/CL waits up to cldl_timing,
+// the drive's Pr4.37 servo-off delay, ...). Before this change Emergency and
+// Reset were queued behind them: Reset only ran after every queued jog had
+// been processed (HMI frozen meanwhile), and the queued jogs replayed their
+// clamp/declamp sequences when the fault was gone.
+//
+// Now:
+//   - EmergencyNow / ResetNow are called directly by the HMI socket and CMM
+//     handlers, never through the queue.
+//   - Both bump sequenceAbortGen. Every blocking wait inside a clamp/declamp
+//     sequence checks it and returns at once.
+//   - Emergency: the latch (channels.TriggerEmergency) makes the 1 ms cyclic
+//     task issue Quick Stop on its next cycle and makes every queued motion
+//     command refuse to start. The rest of the emergency handling runs at
+//     once in its own goroutine.
+//   - Reset: discards every pending queued command, aborts the running
+//     sequence, then runs the normal system reset.
+
+// sequenceAbortGen changes whenever Emergency or Reset is requested.
+var sequenceAbortGen atomic.Uint64
+
+// errSequenceAborted is returned by waits that were cut short.
+type sequenceAbortedError struct{}
+
+func (sequenceAbortedError) Error() string { return "sequence aborted by emergency/reset" }
+
+var errSequenceAborted error = sequenceAbortedError{}
+
+// sequenceToken returns the current generation; pass it to sequenceAborted.
+func sequenceToken() uint64 { return sequenceAbortGen.Load() }
+
+// sequenceAborted reports whether Emergency or Reset happened since tok.
+func sequenceAborted(tok uint64) bool { return sequenceAbortGen.Load() != tok }
+
+// beginSequence marks the start of a clamp/declamp sequence on dev. Waits in
+// that sequence end early once Emergency or Reset is requested after this.
+func beginSequence(dev *MasterDevice) { dev.seqToken.Store(sequenceAbortGen.Load()) }
+
+// seqAborted reports whether Emergency or Reset was requested since the
+// current sequence on dev began.
+func seqAborted(dev *MasterDevice) bool { return sequenceAbortGen.Load() != dev.seqToken.Load() }
+
+func abortSequences(reason string) {
+	sequenceAbortGen.Add(1)
+	logger.Warn("[PRIORITY] ", reason, " — aborting running clamp/declamp sequence")
 }

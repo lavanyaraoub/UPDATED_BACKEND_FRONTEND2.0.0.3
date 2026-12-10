@@ -83,6 +83,10 @@ func (a6 A6Minas) readDeclampSignal(masterDevice *MasterDevice, declampTiming in
 	logger.Debug("waiting for declamp status")
 	start := time.Now()
 	for {
+		if seqAborted(masterDevice) {
+			logger.Warn("[BRAKE-SEQ] phase=DECLAMP_WAIT_ABORTED drive=", masterDevice.Name, " reason=emergency/reset")
+			return false, errSequenceAborted
+		}
 		inputStatus, err := readInputSignal(masterDevice)
 		if err != nil {
 			break
@@ -115,6 +119,10 @@ func (a6 A6Minas) readClampSignal(masterDevice *MasterDevice, clampTiming int) (
 	var onSince time.Time
 	bounces := 0
 	for {
+		if seqAborted(masterDevice) {
+			logger.Warn("[BRAKE-SEQ] phase=CLAMP_WAIT_ABORTED drive=", masterDevice.Name, " reason=emergency/reset")
+			return false, errSequenceAborted
+		}
 		inputStatus, err := readInputSignal(masterDevice)
 		if err != nil {
 			break
@@ -390,6 +398,7 @@ func (a6 A6Minas) ioStatusListener(masterDev *MasterDevice, stop <-chan struct{}
 	lastPOT := false
 	lastNOT := false
 	invalidSince := false
+	lastHWReset := false
 	if masterDev.PdoDIReady {
 		initialDI := int(masterDev.PDODI.Load())
 		lastNOT = (initialDI & (1 << 2)) == 0
@@ -458,10 +467,12 @@ func (a6 A6Minas) ioStatusListener(masterDev *MasterDevice, stop <-chan struct{}
 		ioStat.ALMOUT = updateAlarmOutput(masterDev, ioStat.ALMOUT)
 
 		// ── Bit 5: Hardware RESET input ────────────────────────────────────
-		if pdoStabilised && (di&(1<<5)) != 0 {
+		hwReset := (di & (1 << 5)) != 0
+		if pdoStabilised && hwReset && !lastHWReset {
 			logger.Info("[IO] Hardware reset input detected (bit 5 high) — triggering system reset for:", masterDev.Name)
-			go performSysReset(true)
+			ResetNow(true)
 		}
+		lastHWReset = hwReset
 
 		// Driver state-dependent virtual I/O
 		driverState := getCurrentDriverStatus(masterDev.Name)

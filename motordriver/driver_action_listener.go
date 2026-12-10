@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -58,7 +59,19 @@ func listenDriverAction() {
 	isActionListening.Store(true)
 	for {
 		msg := <-channels.DriverActionChannel
+		actionBusy.Store(true)
+		handleDriverAction(msg)
+		actionBusy.Store(false)
+		if msg.Action == channels.EXIT_DRIVE_LISTENER {
+			return
+		}
+	}
+}
 
+// handleDriverAction runs one queued command. EXIT_DRIVE_LISTENER is handled
+// by the caller after this returns.
+func handleDriverAction(msg channels.DriverAction) {
+	{
 		switch msg.Action {
 		case channels.RESET:
 			performSysReset(true)
@@ -67,7 +80,7 @@ func listenDriverAction() {
 			device := getDeviceForAction(msg)
 			if device == nil {
 				logger.Error("[MANUAL_JOG] no device available")
-				continue
+				return
 			}
 			rotation_direction = msg.Direction
 			var err error
@@ -79,7 +92,7 @@ func listenDriverAction() {
 				if parseErr != nil || jogFeed < 0 || jogFeed > 20 {
 					logger.Error("[MANUAL_JOG] invalid frontend Jog Feed:", msg.Value)
 					statusnotifier.Alarm("Invalid Manual Jog Feed")
-					continue
+					return
 				}
 				err = ManualJog(device, msg.Direction, jogFeed)
 			}
@@ -91,14 +104,14 @@ func listenDriverAction() {
 		case channels.STOP_JOG:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			StopJog(device)
 
 		case channels.ZERO_REF:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			go startZeroReference(device)
 
@@ -108,7 +121,7 @@ func listenDriverAction() {
 		case channels.STEP_MODE:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			pos, _ := strconv.ParseFloat(msg.Value, 64)
 			// Step mode is incremental. Its direction comes from the requested
@@ -123,7 +136,7 @@ func listenDriverAction() {
 		case channels.SET_RPM:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			rpm, _ := strconv.ParseInt(msg.Value, 0, 32)
 			setRpm(device, int(rpm))
@@ -131,7 +144,7 @@ func listenDriverAction() {
 		case channels.MOVE_TO_POSITION:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			degree, _ := strconv.ParseFloat(msg.Value, 64)
 			go moveMotorToDegree(device, degree)
@@ -139,7 +152,7 @@ func listenDriverAction() {
 		case channels.START_EXECUTION:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			logger.Trace("program exec started")
 			notifyDriverStatus("reset", "", device)
@@ -147,37 +160,32 @@ func listenDriverAction() {
 		case channels.POSITION_MODE:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			notifyDriverStatus("mode", msg.Value, device)
 
 		case channels.SHORTEST_PATH_ENABLED:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			notifyDriverStatus("shortest_path_enable", msg.Value, device)
 
 		case channels.EMERGENCY:
-			// Idempotent: normally already latched by the socket/CMM handler.
+			// Legacy queued path. The HMI and CMM now call EmergencyNow directly.
 			channels.TriggerEmergency()
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
-			// Emergency is destructive to the active program. A single reset event
-			// aborts the execution generation and clears all persisted resume state.
-			channels.WriteCommandExecInput("reset", "")
-			stopECSCheck()
-			emergency(device)
-			PowerOffAll(getMasterDevices())
-			statusnotifier.SocketMessage("emergency_done", "emergency completed")
-			statusnotifier.Alarm("Software Emergency pressed")
+			emergencyMu.Lock()
+			runEmergency(device)
+			emergencyMu.Unlock()
 
 		case channels.PROGRAM_EXEC_COMPLETED:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			logger.Trace("program exec completed")
 			notifyDriverStatus("reset", "", device)
@@ -185,7 +193,7 @@ func listenDriverAction() {
 		case channels.FAST_POWER_OFF:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			FastPowerOff(device)
 
@@ -193,12 +201,17 @@ func listenDriverAction() {
 			device := getDeviceForAction(msg)
 			if device == nil {
 				statusnotifier.Alarm("Multiturn reset failed: selected drive not found")
-				continue
+				return
 			}
 			if device.Driver == nil {
 				statusnotifier.Alarm("Multiturn reset is not supported for drive: " + device.Name)
-				continue
+				return
 			}
+
+			// Operator feedback on the Machine Parameters screen: started now,
+			// then multiturn_reset_success / multiturn_reset_failed below.
+			statusnotifier.SocketMessage("multiturn_reset_started",
+				"Multiturn reset started for drive "+device.Name+" - servo OFF, please wait...")
 
 			// Snapshot Error 40 before the encoder-clear sequence. After a
 			// successful clear the PDO error becomes zero, so checking afterward
@@ -212,7 +225,7 @@ func listenDriverAction() {
 				logger.Error("[RESET_MULTI_TURN] ", message)
 				statusnotifier.Alarm(message)
 				statusnotifier.SocketMessage("multiturn_reset_failed", message)
-				continue
+				return
 			}
 
 			encoderOrigin, machineHome, err := captureAndSaveHomingCalibration(device)
@@ -222,7 +235,7 @@ func listenDriverAction() {
 				logger.Error("[RESET_MULTI_TURN] ", message)
 				statusnotifier.Alarm(message)
 				statusnotifier.SocketMessage("multiturn_reset_failed", message)
-				continue
+				return
 			}
 			logger.Info("[RESET_MULTI_TURN] home calibration saved: drive=", device.Name,
 				" encoderOrigin=", encoderOrigin, " machineHome=", machineHome)
@@ -232,7 +245,7 @@ func listenDriverAction() {
 				logger.Info("[RESET_MULTI_TURN] ", message)
 				statusnotifier.AlarmCleared()
 				statusnotifier.SocketMessage("multiturn_reset_success", message)
-				continue
+				return
 			}
 
 			message := "Multiturn reset successful. Home reference updated from Home Offset; run Zero Reference."
@@ -242,7 +255,7 @@ func listenDriverAction() {
 		case channels.SET_WORK_OFFSET:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			notifyDriverStatusWithWait("workoffset", msg.Value, device)
 
@@ -253,7 +266,7 @@ func listenDriverAction() {
 		case channels.STOP_PROGRAM_EXECUTION:
 			device := getDeviceForAction(msg)
 			if device == nil {
-				continue
+				return
 			}
 			stopECSCheck()
 			if IsPDOActive() && device.PdoReady {
@@ -394,4 +407,68 @@ func recalculateCalibratedHomes() {
 
 func doneDriverAction() {
 	channels.NotifyCmdComplete()
+}
+
+// drainActionQueue discards every command still waiting in the action queue.
+func drainActionQueue() int {
+	ch := channels.DriverActionChannel
+	if ch == nil {
+		return 0
+	}
+	n := 0
+	for {
+		select {
+		case msg := <-ch:
+			if msg.Action == channels.EXIT_DRIVE_LISTENER {
+				// Not ours to drop: put it back for the listener.
+				select {
+				case ch <- msg:
+				default:
+				}
+				return n
+			}
+			n++
+		default:
+			return n
+		}
+	}
+}
+
+// actionBusy is true while the action listener is executing a command.
+var actionBusy atomic.Bool
+
+func waitActionIdle(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for actionBusy.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+var emergencyMu sync.Mutex
+
+// EmergencyNow handles an emergency request immediately (HMI / CMM).
+func EmergencyNow(driveName string) {
+	channels.TriggerEmergency() // cyclic task: Quick Stop from the next 1 ms cycle
+	abortSequences("EMERGENCY")
+	go func() {
+		emergencyMu.Lock()
+		defer emergencyMu.Unlock()
+		device := getDeviceForAction(channels.DriverAction{DriveName: driveName})
+		if device == nil {
+			logger.Error("[PRIORITY] EMERGENCY: no device available")
+			return
+		}
+		runEmergency(device)
+	}()
+}
+
+// runEmergency is the emergency handling shared by EmergencyNow and the
+// (legacy) queued EMERGENCY action.
+func runEmergency(device *MasterDevice) {
+	channels.WriteCommandExecInput("reset", "")
+	stopECSCheck()
+	emergency(device)
+	PowerOffAll(getMasterDevices())
+	statusnotifier.SocketMessage("emergency_done", "emergency completed")
+	statusnotifier.Alarm("Software Emergency pressed")
 }

@@ -59,7 +59,10 @@ exec:
 	sudo systemctl stop jamun || true
 	sleep 2
 	sudo env LD_LIBRARY_PATH=$(PWD):$(APP_DIR):$(ETHERLAB_LIB) GOGC=500 chrt -f 80 ./$(APP_NAME) || true
-	@if [ -f /mnt/app/jamun/updates/current_update ] || [ -f /mnt/app/jamun/updates/pending_rollback ]; then \
+	@# Only when Install / Restore was actually requested (or an install was
+	@# interrupted) - a downloaded update alone is never installed on exit.
+	@if [ -f /mnt/app/jamun/updates/install_requested ] || [ -f /mnt/app/jamun/updates/pending_rollback ] || \
+	   grep -Eqs '^State:[[:space:]]*(installing|backup_complete)$$' /mnt/app/jamun/updates/current_update; then \
 		echo ">>> Pending OTA/Rollback detected - running pre_start_ota.sh..."; \
 		sudo bash /mnt/app/jamun/scripts/pre_start_ota.sh; \
 		echo ">>> Done. Run make exec again to start jamun on updated files."; \

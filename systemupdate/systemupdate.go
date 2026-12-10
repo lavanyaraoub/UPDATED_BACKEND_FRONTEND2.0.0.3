@@ -98,16 +98,8 @@ func PerformSystemUpdate(sendUINotification bool) {
 		return
 	}
 
-	// Validate jamun binary
-	if _, err := os.Stat(filepath.Join(stagePath, "jamun")); os.IsNotExist(err) {
-		logger.Error("Staged jamun binary missing")
-		if sendUINotification {
-			channels.SendSystemNotice("Update failed: staged binary missing. Please check for updates again.")
-		}
-		os.Remove(updateLockPath)
-		isUpdateInProgress = false
-		return
-	}
+	// The package carries only the files to change; it does not have to
+	// contain the jamun binary (pre_start_ota.sh checks the installed one).
 
 	// Validate OTA script
 	if _, err := os.Stat(otaScriptPath); os.IsNotExist(err) {

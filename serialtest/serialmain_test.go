@@ -12,8 +12,10 @@ package serialtest
 // or real hardware.
 
 import (
+	"errors"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // ─── sanitizeRS232Frame ────────────────────────────────────────────────────
@@ -356,5 +358,91 @@ func TestFindInsertBeforeEnd_FirstMatchWins(t *testing.T) {
 	got := findInsertBeforeEnd(lines)
 	if got != 0 {
 		t.Errorf("findInsertBeforeEnd = %d, want 0 (first M30 match)", got)
+	}
+}
+
+// ---- RS232 cable disconnected at the Raspberry Pi ----
+
+type piCableHarness struct {
+	now    time.Time
+	rs232  bool
+	shown  bool
+	raised int
+}
+
+func newPiCableHarness(t *testing.T) *piCableHarness {
+	h := &piCableHarness{now: time.Unix(1000, 0), rs232: true}
+	oldOn, oldShown, oldRaise, oldNow := piCableRS232On, piCableAlarmShown, piCableRaise, piCableNow
+	piCableRS232On = func() bool { return h.rs232 }
+	piCableAlarmShown = func() bool { return h.shown }
+	piCableRaise = func() { h.raised++; h.shown = true }
+	piCableNow = func() time.Time { return h.now }
+	piCableLost.Store(false)
+	piCableLastRaise.Store(0)
+	t.Cleanup(func() {
+		piCableRS232On, piCableAlarmShown, piCableRaise, piCableNow = oldOn, oldShown, oldRaise, oldNow
+		piCableLost.Store(false)
+	})
+	return h
+}
+
+func TestPiCable_UnpluggedRaisesOnce(t *testing.T) {
+	h := newPiCableHarness(t)
+	notePiCableLost(errors.New("open /dev/ttyUSB0: no such file"))
+	if h.raised != 1 {
+		t.Fatalf("expected alarm at once, got %d", h.raised)
+	}
+	// Retry loop keeps failing: no flood while the alarm is shown.
+	for i := 0; i < 10; i++ {
+		h.now = h.now.Add(time.Second)
+		notePiCableLost(errors.New("again"))
+		piCableTick()
+	}
+	if h.raised != 1 {
+		t.Fatalf("alarm must not repeat while shown, got %d", h.raised)
+	}
+}
+
+func TestPiCable_ResetWhileStillUnplugged_RaisesAgain(t *testing.T) {
+	h := newPiCableHarness(t)
+	notePiCableLost(errors.New("x"))
+	h.shown = false // operator pressed Reset
+	h.now = h.now.Add(3 * time.Second)
+	piCableTick()
+	if h.raised != 2 {
+		t.Fatalf("cable still out after Reset: alarm must come back, got %d", h.raised)
+	}
+}
+
+func TestPiCable_ReconnectedThenReset_StaysCleared(t *testing.T) {
+	h := newPiCableHarness(t)
+	notePiCableLost(errors.New("x"))
+	notePiCableBack() // plugged in again: alarm stays until Reset
+	if !h.shown {
+		t.Fatal("alarm must stay until Reset")
+	}
+	h.shown = false // Reset
+	h.now = h.now.Add(5 * time.Second)
+	piCableTick()
+	if h.raised != 1 {
+		t.Fatal("cable is back: Reset must clear the alarm for good")
+	}
+}
+
+func TestPiCable_NoAlarmWhenRS232Off(t *testing.T) {
+	h := newPiCableHarness(t)
+	h.rs232 = false
+	notePiCableLost(errors.New("x"))
+	h.now = h.now.Add(5 * time.Second)
+	piCableTick()
+	if h.raised != 0 {
+		t.Fatal("RS232 mode off: an unused port must not alarm")
+	}
+	// RS232 switched on while the cable is still out: alarm appears.
+	h.rs232 = true
+	h.now = h.now.Add(5 * time.Second)
+	piCableTick()
+	if h.raised != 1 {
+		t.Fatal("alarm expected once RS232 mode is switched on")
 	}
 }

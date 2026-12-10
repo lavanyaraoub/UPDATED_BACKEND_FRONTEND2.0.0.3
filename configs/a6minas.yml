@@ -549,8 +549,8 @@ ethercat:
 #                A6 Minas with 20-bit encoder: 20000
 # ============================================================
 motion:
-  rpm_const: 720000
-  drive_x_ratio: 120000
+  rpm_const: 120000
+  drive_x_ratio: 20000
   # ----------------------------------------------------------------
   # absolute_encoder: Pr0.15 = 4 "infinite rotation absolute" (rotary table).
   # Remove this whole block to return to the legacy Pr0.15 = 2 behaviour.
@@ -572,8 +572,8 @@ motion:
   # ----------------------------------------------------------------
   absolute_encoder:
     mode: 4
-    multiturn_upper_limit: 299
-    modulo_counts: 43200000
+    multiturn_upper_limit: 119
+    modulo_counts: 7200000
     positioning_option: 2
     verify_parameters: true
 

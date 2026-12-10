@@ -6,6 +6,9 @@ DST="/mnt/app/jamun"
 BACKUP_ROOT="$DST/jamun_backups"
 META="$ROOT/current_update"
 PENDING_ROLLBACK="$ROOT/pending_rollback"
+# Written by apply_ota.sh when the operator presses Install. Without it a
+# downloaded ("ready") update stays staged and is NOT installed.
+INSTALL_REQUESTED="$ROOT/install_requested"
 LOCK="$ROOT/update.lock"
 LOG_DIR="$DST/log"
 LOG="$LOG_DIR/ota.log"
@@ -111,7 +114,8 @@ make_manifest() {
 
 verify_manifest() {
   local files="$1" manifest="$2" rel expected_size expected_sha mode uid gid path listed actual
-  [ -d "$files" ] && [ -s "$manifest" ] || return 1
+  # A backup may be empty when the package only ADDS files.
+  [ -d "$files" ] && [ -f "$manifest" ] || return 1
   listed=0
   while IFS=$'\t' read -r rel expected_size expected_sha mode uid gid; do
     [ -n "$rel" ] && [ "${#expected_sha}" -eq 64 ] || return 1
@@ -133,7 +137,62 @@ verify_backup_seal() {
   [ "${#recorded}" -eq 64 ] || { log "BACKUP_SEAL_MISSING backup=$backup"; return 1; }
   actual="$(sha256_file "$backup/manifest.tsv")" || return 1
   [ "$actual" = "$recorded" ] || { log "BACKUP_MANIFEST_SHA256_MISMATCH backup=$backup"; return 1; }
+  if [ -f "$backup/added.tsv" ]; then
+    recorded="$(sed -n 's/^ADDED_SHA256=//p' "$backup/backup.meta" | head -n1)"
+    [ "$(sha256_file "$backup/added.tsv")" = "$recorded" ] || { log "BACKUP_ADDED_LIST_SHA256_MISMATCH backup=$backup"; return 1; }
+  fi
   verify_manifest "$backup/files" "$backup/manifest.tsv"
+}
+
+# ---------------------------------------------------------------------------
+# File-by-file OTA
+#
+# The package carries only the files to change. Each of them is written over
+# the live file; nothing else in /mnt/app/jamun is deleted or replaced.
+# ---------------------------------------------------------------------------
+
+# Is this package path inside an item OTA is allowed to install?
+is_installable() {
+  local top="${1%%/*}" item
+  case "$1" in ""|/*|../*|*/../*|..) return 1;; esac
+  for item in "${REPLACEABLE[@]}"; do
+    [ "$top" = "$item" ] && return 0
+  done
+  return 1
+}
+
+# Files to install, as "SHA256<TAB>SIZE<TAB>path" lines from the sealed
+# staging manifest. Paths outside the installable items are logged and skipped.
+install_list() {
+  local manifest="$1" sha size rel
+  while IFS=$'\t' read -r sha size rel; do
+    [ -n "$rel" ] || continue
+    if is_installable "$rel"; then
+      printf '%s\t%s\t%s\n' "$sha" "$size" "$rel"
+    else
+      log "OTA_FILE_IGNORED file=$rel (not an installable location)"
+    fi
+  done < "$manifest"
+}
+
+# Put one file in place WITHOUT deleting anything else: copy it to a temp file
+# in the same folder, check its SHA-256, then rename it over the live file.
+# A rename is all-or-nothing: the live file is either fully old or fully new,
+# even if power is lost at that moment.
+replace_file() {
+  local src="$1" dst="$2" sha="$3" dir tmp
+  if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+    log "OTA_PATH_IS_A_FOLDER file=$dst"
+    return 1
+  fi
+  dir="$(dirname "$dst")"
+  mkdir -p "$dir" || return 1
+  tmp="${dir:?}/.$(basename "$dst").ota-new"
+  rm -f -- "${tmp:?}"
+  cp -p -- "$src" "$tmp" || { rm -f -- "${tmp:?}"; return 1; }
+  sync "$tmp"
+  [ "$(sha256_file "$tmp")" = "$sha" ] || { log "OTA_TEMP_SHA256_MISMATCH file=$dst"; rm -f -- "${tmp:?}"; return 1; }
+  mv -f -- "$tmp" "$dst" || { rm -f -- "${tmp:?}"; return 1; }
 }
 
 verify_content_tree() {
@@ -174,39 +233,51 @@ merge_saved_logs() {
 }
 
 restore_backup() {
-  local backup="$1" reason="$2" restore_tmp="${DST}.restore" item
+  local backup="$1" reason="$2" rel expected_size expected_sha mode uid gid
   verify_backup_seal "$backup" || { log "Backup verification failed: $backup"; return 1; }
-  rm -rf "$restore_tmp"
-  mkdir -p "$restore_tmp"
-  cp -a "$backup/files/." "$restore_tmp/" || return 1
-  verify_manifest "$restore_tmp" "$backup/manifest.tsv" || return 1
-  # Restore only the allowlisted application payload. Protected customer and
-  # device data is never deleted or copied from an OTA backup.
-  for item in "${REPLACEABLE[@]}"; do
-    [ -e "$restore_tmp/$item" ] || continue
-    rm -rf -- "$DST/$item" || return 1
-    cp -a "$restore_tmp/$item" "$DST/$item" || return 1
-  done
-  rm -rf "$restore_tmp"
+  # 1. Put every backed-up file back over the live one (temp file, SHA-256
+  #    check, rename). Folders and files not in the backup are not touched.
+  #    Protected customer and device data is never in a backup.
+  while IFS=$'\t' read -r rel expected_size expected_sha mode uid gid; do
+    [ -n "$rel" ] || continue
+    is_installable "$rel" || continue
+    replace_file "$backup/files/$rel" "$DST/$rel" "$expected_sha" || { log "ROLLBACK_FILE_FAILED file=$rel"; return 1; }
+    log "ROLLBACK_FILE_RESTORED file=$rel"
+  done < "$backup/manifest.tsv"
+  # 2. Remove only the files that the update ADDED (they did not exist before).
+  if [ -f "$backup/added.tsv" ]; then
+    while IFS= read -r rel; do
+      is_installable "$rel" || continue
+      if [ -f "${DST:?}/${rel:?}" ] || [ -L "${DST:?}/${rel:?}" ]; then
+        rm -f -- "${DST:?}/${rel:?}" || return 1
+        log "ROLLBACK_ADDED_FILE_REMOVED file=$rel"
+      fi
+    done < "$backup/added.tsv"
+  fi
   rotate_live_log "$reason"
   [ -x "$DST/jamun" ] || return 1
   chmod -R 777 "$DST" || return 1
-  # Verify every restored allowlisted file against the sealed backup.
+  # 3. Verify every restored file against the sealed backup, and that the
+  #    added files are gone.
   while IFS=$'\t' read -r rel expected_size expected_sha mode uid gid; do
-    case "$rel" in
-      commands/*|configs/*|scripts/*|www_v2/*|ethercatinterface.c|ethercatinterface.h|ethercatinterface.o|libethercatinterface.so|jamun|version.txt) ;;
-      *) continue;;
-    esac
+    [ -n "$rel" ] || continue
+    is_installable "$rel" || continue
     [ -f "$DST/$rel" ] || { log "ROLLBACK_FILE_MISSING file=$rel"; return 1; }
     [ "$(stat -c '%s' "$DST/$rel")" = "$expected_size" ] || { log "ROLLBACK_SIZE_MISMATCH file=$rel"; return 1; }
     [ "$(sha256_file "$DST/$rel")" = "$expected_sha" ] || { log "ROLLBACK_SHA256_MISMATCH file=$rel"; return 1; }
   done < "$backup/manifest.tsv"
+  if [ -f "$backup/added.tsv" ]; then
+    while IFS= read -r rel; do
+      is_installable "$rel" || continue
+      [ ! -e "$DST/$rel" ] || { log "ROLLBACK_ADDED_FILE_STILL_PRESENT file=$rel"; return 1; }
+    done < "$backup/added.tsv"
+  fi
   log "ROLLBACK_SHA256_VERIFIED backup=$backup"
   sync
 }
 
 create_backup_once() {
-  local existing version source_version stamp id partial final manifest_sha item
+  local list="$1" existing version source_version stamp id partial final manifest_sha added_sha sha size rel
   existing="$(field Backup)"
   if [ -n "$existing" ]; then
     verify_backup_seal "$existing" || return 1
@@ -221,22 +292,35 @@ create_backup_once() {
   final="$BACKUP_ROOT/$id"
   rm -rf "$partial"
   mkdir -p "$partial/files"
-  log "Creating single recovery backup: $final"
-  for item in "${REPLACEABLE[@]}"; do
-    [ -e "$DST/$item" ] || continue
-    cp -a "$DST/$item" "$partial/files/$item" || { rm -rf "$partial"; return 1; }
-  done
+  : > "$partial/added.tsv"
+  log "Creating recovery backup of the files this update will overwrite: $final"
+  # Only the files in the package: existing ones are copied, new ones are
+  # recorded as "added" so a rollback removes them again.
+  while IFS=$'\t' read -r sha size rel; do
+    [ -n "$rel" ] || continue
+    if [ -e "$DST/$rel" ] || [ -L "$DST/$rel" ]; then
+      [ -f "$DST/$rel" ] || { log "BACKUP_PATH_NOT_A_FILE file=$rel"; rm -rf "$partial"; return 1; }
+      mkdir -p "$partial/files/$(dirname "$rel")" || { rm -rf "$partial"; return 1; }
+      cp -a -- "$DST/$rel" "$partial/files/$rel" || { rm -rf "$partial"; return 1; }
+    else
+      printf '%s\n' "$rel" >> "$partial/added.tsv"
+    fi
+  done < "$list"
   make_manifest "$partial/files" "$partial/manifest.tsv" || { rm -rf "$partial"; return 1; }
   verify_manifest "$partial/files" "$partial/manifest.tsv" || { rm -rf "$partial"; return 1; }
   manifest_sha="$(sha256_file "$partial/manifest.tsv")" || { rm -rf "$partial"; return 1; }
+  sync "$partial/added.tsv"
+  added_sha="$(sha256_file "$partial/added.tsv")" || { rm -rf "$partial"; return 1; }
   cat > "$partial/backup.meta" <<EOF
 BACKUP_ID=$id
 CREATED_AT=$(date --iso-8601=seconds)
 SOURCE_VERSION=$source_version
 TARGET_VERSION=$version
 REASON=pre_ota
+FORMAT=per_file
 STATUS=verified
 MANIFEST_SHA256=$manifest_sha
+ADDED_SHA256=$added_sha
 EOF
   sync "$partial/backup.meta" "$partial/manifest.tsv"
   mv "$partial" "$final" || return 1
@@ -248,41 +332,31 @@ EOF
 }
 
 apply_staged_update() {
-  local src="$1" backup="$2" item tmp
+  local src="$1" backup="$2" list="$3" sha size rel what count=0
   set_field State installing || return 1
   write_status INSTALLING "Installing verified update. CRITICAL: do not power off or reboot." 75
   rotate_live_log pre_ota
-  for item in "${REPLACEABLE[@]}"; do
-    [ -e "$src/$item" ] || continue
-    tmp="$DST/.${item}.ota-new"
-    rm -rf -- "$tmp" || { restore_backup "$backup" ota_failed; return 1; }
-    cp -a "$src/$item" "$tmp" || { rm -rf -- "$tmp"; restore_backup "$backup" ota_failed; return 1; }
-    if [ -f "$src/$item" ]; then
-      [ "$(stat -c '%s' "$src/$item")" = "$(stat -c '%s' "$tmp")" ] || { rm -f -- "$tmp"; restore_backup "$backup" ota_failed; return 1; }
-      [ "$(sha256sum "$src/$item"|awk '{print $1}')" = "$(sha256sum "$tmp"|awk '{print $1}')" ] || { rm -f -- "$tmp"; restore_backup "$backup" ota_failed; return 1; }
-    elif [ -d "$src/$item" ]; then
-      verify_content_tree "$src/$item" "$tmp" || { rm -rf -- "$tmp"; restore_backup "$backup" ota_failed; return 1; }
-    fi
-    sync "$tmp" || { rm -rf -- "$tmp"; restore_backup "$backup" ota_failed; return 1; }
-    rm -rf -- "$DST/$item" || { restore_backup "$backup" ota_failed; return 1; }
-    mv "$tmp" "$DST/$item" || { restore_backup "$backup" ota_failed; return 1; }
-    sync "$DST" || { restore_backup "$backup" ota_failed; return 1; }
-  done
+  # Every file in the package is written over the live file, identical or
+  # not. Nothing else is deleted or replaced.
+  while IFS=$'\t' read -r sha size rel; do
+    [ -n "$rel" ] || continue
+    if [ -e "$DST/$rel" ]; then what=UPDATED; else what=ADDED; fi
+    replace_file "$src/$rel" "$DST/$rel" "$sha" || { log "OTA_FILE_FAILED file=$rel"; restore_backup "$backup" ota_failed; return 1; }
+    log "OTA_FILE_$what file=$rel"
+    count=$((count + 1))
+  done < "$list"
+  sync "$DST"
   chown -R root:root "$DST"
   chmod -R 777 "$DST"
-  [ -x "$DST/jamun" ] || { restore_backup "$backup" ota_failed; return 1; }
-  # Recheck each replacement against the sealed staging tree after chmod/chown.
-  # SHA-256 is content-only, so intended permission normalization is allowed.
+  [ -x "$DST/jamun" ] || { log "INSTALLED_JAMUN_NOT_EXECUTABLE"; restore_backup "$backup" ota_failed; return 1; }
+  # Recheck the sealed staging tree, then every installed file at its live
+  # location. SHA-256 is content-only, so permission normalization is allowed.
   verify_stage_manifest "$src" "$(field StagingManifest)" || { log "INSTALL_SHA256_MISMATCH"; restore_backup "$backup" ota_failed; return 1; }
-  for item in "${REPLACEABLE[@]}"; do
-    [ -e "$src/$item" ] || continue
-    if [ -f "$src/$item" ]; then
-      [ "$(sha256_file "$src/$item")" = "$(sha256_file "$DST/$item")" ] || { log "INSTALL_SHA256_MISMATCH item=$item"; restore_backup "$backup" ota_failed; return 1; }
-    else
-      verify_content_tree "$src/$item" "$DST/$item" || { log "INSTALL_TREE_SHA256_MISMATCH item=$item"; restore_backup "$backup" ota_failed; return 1; }
-    fi
-  done
-  log "INSTALL_SHA256_VERIFIED version=$(field Version)"
+  while IFS=$'\t' read -r sha size rel; do
+    [ -n "$rel" ] || continue
+    [ -f "$DST/$rel" ] && [ "$(sha256_file "$DST/$rel")" = "$sha" ] || { log "INSTALL_SHA256_MISMATCH file=$rel"; restore_backup "$backup" ota_failed; return 1; }
+  done < "$list"
+  log "INSTALL_SHA256_VERIFIED version=$(field Version) files=$count"
   sync
 }
 
@@ -362,8 +436,17 @@ fi
 
 stage="$ROOT/staging/${filename%.tar.gz}"
 
+# Checking for updates only downloads and stages them. Install only after the
+# operator pressed Install (apply_ota.sh). "backup_complete" means an install
+# that was requested had already started, so it continues.
+if [ "$state" = "ready" ] && [ ! -f "$INSTALL_REQUESTED" ]; then
+  log "UPDATE_STAGED_NOT_REQUESTED version=$(field Version) - not installing; starting current version"
+  exit 0
+fi
+
 case "$state" in ready|backup_complete) ;; *) log "Invalid OTA state: $state"; exit 1;; esac
-[ -d "$stage" ] && [ -x "$stage/jamun" ] || {
+# The package carries only the files to change; it need not contain jamun.
+[ -d "$stage" ] || {
   log "Verified staging missing: $stage"
   reset_ota_workspace || exit 1
   exit 0
@@ -376,9 +459,18 @@ if ! verify_staged_transaction; then
   exit 1
 fi
 
-backup="$(create_backup_once)" || { log "BACKUP_FAILED"; rm -f "$LOCK"; exit 1; }
+install_files="$ROOT/install_list.tsv"
+install_list "$(field StagingManifest)" > "$install_files" || { log "INSTALL_LIST_FAILED"; reset_ota_workspace; exit 0; }
+if [ ! -s "$install_files" ]; then
+  log "OTA_NOTHING_TO_INSTALL current_install_preserved"
+  reset_ota_workspace || exit 1
+  exit 0
+fi
+log "OTA_FILES_TO_INSTALL count=$(wc -l < "$install_files")"
+
+backup="$(create_backup_once "$install_files")" || { log "BACKUP_FAILED"; rm -f "$LOCK"; exit 1; }
 write_status BACKUP_VERIFIED "Recovery backup verified. Installing update; do not power off." 65
-if apply_staged_update "$stage" "$backup"; then
+if apply_staged_update "$stage" "$backup" "$install_files"; then
   version="$(field Version)"
   reset_ota_workspace || { log "OTA_CLEANUP_FAILED"; exit 1; }
   log "OTA_COMPLETE version=$version backup=$backup"
